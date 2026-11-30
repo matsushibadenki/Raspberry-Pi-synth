@@ -20,6 +20,7 @@ use raspberry_pi_synth::hardware::ump as ump_device;
 use raspberry_pi_synth::instruments::{InstrumentKind, StereoInstrument};
 use raspberry_pi_synth::midi::{ControlValue, Message};
 use raspberry_pi_synth::preset::{self, OutputParameters, Patch, ProgramAddress};
+use raspberry_pi_synth::sampler::{Bank, Clip};
 use raspberry_pi_synth::ump::RouteAddress;
 use rtrb::{Consumer, Producer, RingBuffer};
 
@@ -87,7 +88,7 @@ impl Route {
         address: RouteAddress,
         rate: u32,
         patch: Patch,
-        sound: SoundOptions,
+        sound: SoundOptions<'_>,
     ) -> Result<Self, Box<dyn Error>> {
         let mut synth = match sound.instrument {
             InstrumentKind::Analog => PolySynth::new_analog(rate),
@@ -96,6 +97,13 @@ impl Route {
         .ok_or("invalid sample rate")?;
         let instrument = match sound.instrument {
             InstrumentKind::Basic | InstrumentKind::Analog => None,
+            InstrumentKind::Sampler => Some(
+                StereoInstrument::new_sampler(
+                    Arc::clone(sound.sampler_bank.ok_or("sampler bank required")?),
+                    rate,
+                )
+                .ok_or("unsupported sampler sample rate")?,
+            ),
             kind => Some(
                 StereoInstrument::new(kind, rate).ok_or("unsupported instrument sample rate")?,
             ),
@@ -328,7 +336,8 @@ impl Route {
 }
 
 #[derive(Clone, Copy, Default)]
-struct SoundOptions {
+struct SoundOptions<'a> {
+    sampler_bank: Option<&'a Arc<Bank>>,
     instrument: InstrumentKind,
     chorus_mix: Option<f64>,
     reverb_mix: Option<f64>,
@@ -354,7 +363,7 @@ impl Renderer {
         sample_rate: u32,
         addresses: &[RouteAddress],
         patch: Patch,
-        sound: SoundOptions,
+        sound: SoundOptions<'_>,
     ) -> Result<(Self, MidiSender), Box<dyn Error>> {
         let routes = addresses
             .iter()
@@ -1055,7 +1064,7 @@ impl OutputStage {
     fn new(
         rate: u32,
         parameters: OutputParameters,
-        sound: SoundOptions,
+        sound: SoundOptions<'_>,
     ) -> Result<Self, Box<dyn Error>> {
         let strip = MixStrip::new(rate, parameters.mix)
             .ok_or("pan must be between -1 and 1 and mix gain between -60 and 12 dB")?;
@@ -1230,6 +1239,7 @@ fn play(source: MidiSource, device: &str, options: Options<'_>) -> Result<(), Bo
         effect_graph,
         output,
         sound,
+        sampler_manifest,
     } = options;
     if matches!(&source, MidiSource::Sequencer(_))
         && (ump_group.is_some() || !ump_routes.is_empty())
@@ -1269,6 +1279,11 @@ fn play(source: MidiSource, device: &str, options: Options<'_>) -> Result<(), Bo
     let prepared_graph = effect_graph
         .map(|path| GraphLoader::start(path, settings.rate, &addresses, catalog_channel))
         .transpose()?;
+    let sampler_bank = sampler_manifest.map(Bank::load).transpose()?.map(Arc::new);
+    let sound = SoundOptions {
+        sampler_bank: sampler_bank.as_ref(),
+        ..sound
+    };
     let (mut renderer, sender) = Renderer::build(settings.rate, &addresses, patch, sound)?;
     if let Some((loader, mut initial)) = prepared_graph {
         renderer.install_graphs(&mut initial);
@@ -1524,7 +1539,7 @@ fn simulate(options: Options<'_>) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-const USAGE: &str = "usage: synth <MIDI client:port> <PCM device> or synth --midi-names CLIENT PORT <PCM device> or synth --ump ENDPOINT <PCM device> [--ump-group 0–15 | --ump-route GROUP:CHANNEL ...] [--instrument basic|piano|spectral|strings|analog] [--chorus-mix VALUE] [--reverb-mix VALUE] [--preset PATH] [--program-bank DIRECTORY] [--effects-graph PATH] [--monitor] [--sample-rate HZ] [--pcm-format s16|s24|s32] [--period-frames N] [--midi-channel N] [--pan VALUE] [--mix-gain-db DB] [--delay-ms MS] [--delay-feedback VALUE] [--delay-mix VALUE] | synth --list-devices | synth --probe-pcm hw:DEVICE | synth --simulate [PCM and effects options] | synth --save-preset PATH [SOURCE]";
+const USAGE: &str = "usage: synth <MIDI client:port> <PCM device> or synth --midi-names CLIENT PORT <PCM device> or synth --ump ENDPOINT <PCM device> [--ump-group 0–15 | --ump-route GROUP:CHANNEL ...] [--instrument NAME] [--sample-bank JSON] [--chorus-mix VALUE] [--reverb-mix VALUE] [--preset PATH] [--program-bank DIRECTORY] [--effects-graph PATH] [--monitor] [--sample-rate HZ] [--pcm-format s16|s24|s32] [--period-frames N] [--midi-channel N] [--pan VALUE] [--mix-gain-db DB] [--delay-ms MS] [--delay-feedback VALUE] [--delay-mix VALUE] | synth --list-devices | synth --probe-pcm hw:DEVICE | synth --simulate [PCM and effects options] | synth --save-preset PATH [SOURCE] | synth --record-sample DEVICE OUTPUT.wav RATE CHANNELS FRAMES | synth --cut-sample INPUT.wav OUTPUT.wav START END [CROSSFADE_FRAMES] | synth --trim-sample INPUT.wav OUTPUT.wav START END";
 
 #[derive(Default)]
 struct Options<'a> {
@@ -1537,7 +1552,8 @@ struct Options<'a> {
     ump_group: Option<u8>,
     ump_routes: Vec<RouteAddress>,
     output: OutputOverrides,
-    sound: SoundOptions,
+    sound: SoundOptions<'a>,
+    sampler_manifest: Option<&'a Path>,
 }
 
 fn parse_options(args: &[String], simulation: bool) -> Result<Options<'_>, Box<dyn Error>> {
@@ -1552,8 +1568,11 @@ fn parse_options(args: &[String], simulation: bool) -> Result<Options<'_>, Box<d
             "--instrument" if !simulation && instrument.is_none() => {
                 instrument = Some(
                     InstrumentKind::parse(args.next().ok_or(USAGE)?)
-                        .ok_or("instrument must be basic, piano, spectral, strings or analog")?,
+                        .ok_or("unknown instrument; use basic, piano, spectral, strings, violin, viola, cello, double-bass, analog, flute, clarinet, oboe, bassoon, trumpet, horn, trombone, tuba, timpani, snare-drum, bass-drum, xylophone, glockenspiel, cymbal or sampler")?,
                 );
+            }
+            "--sample-bank" if !simulation && options.sampler_manifest.is_none() => {
+                options.sampler_manifest = Some(Path::new(args.next().ok_or(USAGE)?));
             }
             "--chorus-mix" if !simulation && options.sound.chorus_mix.is_none() => {
                 let mix = args.next().ok_or(USAGE)?.parse::<f64>()?;
@@ -1642,6 +1661,9 @@ fn parse_options(args: &[String], simulation: bool) -> Result<Options<'_>, Box<d
         }
     }
     options.sound.instrument = instrument.unwrap_or_default();
+    if (options.sound.instrument == InstrumentKind::Sampler) != options.sampler_manifest.is_some() {
+        return Err("--instrument sampler and --sample-bank must be used together".into());
+    }
     options.settings.rate = sample_rate.unwrap_or(options.settings.rate);
     options.settings.encoding = encoding.unwrap_or(options.settings.encoding);
     if delay_time.is_none()
@@ -1697,6 +1719,31 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             Ok(())
         }
         [mode, options @ ..] if mode == "--simulate" => simulate(parse_options(options, true)?),
+        [mode, device, output, rate, channels, frames] if mode == "--record-sample" => {
+            let clip = raspberry_pi_synth::hardware::capture::record_clip(
+                device,
+                rate.parse()?,
+                channels.parse()?,
+                frames.parse()?,
+            )
+            .map_err(std::io::Error::other)?;
+            clip.write_wav(output)?;
+            Ok(())
+        }
+        [mode, input, output, start, end, rest @ ..]
+            if (mode == "--cut-sample" && rest.len() <= 1)
+                || (mode == "--trim-sample" && rest.is_empty()) =>
+        {
+            let mut clip = Clip::read_wav(input)?;
+            let range = start.parse()?..end.parse()?;
+            match (mode.as_str(), rest) {
+                ("--trim-sample", _) => clip.trim(range)?,
+                (_, [overlap]) => clip.cut_with_crossfade(range, overlap.parse()?)?,
+                _ => clip.cut(range)?,
+            }
+            clip.write_wav(output)?;
+            Ok(())
+        }
         [mode, destination] if mode == "--save-preset" => {
             preset::save_patch(Path::new(destination), Patch::default()).map(drop)?;
             Ok(())

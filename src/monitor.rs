@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use raspberry_pi_synth::ump::RouteAddress;
 use raspberry_pi_synth::{
     Parameters,
-    effects::{EffectEdit, EffectGraph, EffectStatus},
+    effects::{EffectEdit, EffectGraph, EffectStatus, ImportOptions, MAX_EFFECT_IMPORT_BYTES},
     preset::{OutputParameters, ProgramAddress},
 };
 use rtrb::{Consumer, Producer, PushError, RingBuffer};
@@ -13,7 +13,8 @@ use serde::{Deserialize, Serialize};
 use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
 
 use crate::effect_reload::{
-    ProgramCatalog, ProgramQuery, ProgramSort, ProgramTransfer, RenameResult, SortOrder,
+    ImportResult, ProgramCatalog, ProgramQuery, ProgramSort, ProgramTransfer, RenameResult,
+    SortOrder,
 };
 
 const PORT: u16 = 8765;
@@ -21,6 +22,7 @@ const SNAPSHOT_PATH: &str = "/api/v1/snapshot";
 const UPDATE_INTERVAL: Duration = Duration::from_secs(1);
 const STALE_AFTER: Duration = Duration::from_secs(3);
 
+const EFFECT_ARCHIVE_PATH: &str = "/api/v1/effects/programs/archive";
 const EFFECT_PROGRAMS_PATH: &str = "/api/v1/effects/programs";
 const EFFECTS_PATH: &str = "/api/v1/effects";
 const MAX_EFFECT_BODY: usize = 1_024;
@@ -380,13 +382,21 @@ fn decode_search_name(value: &str) -> Option<String> {
     EffectGraph::valid_program_name(&name).then(|| name.to_lowercase())
 }
 
-fn list_effect_programs(query: Option<&str>, catalog: Option<&ProgramCatalog>) -> (u16, String) {
-    let invalid = || (400, r#"{"error":"invalid_effects_route"}"#.into());
-    let invalid_filter = || (400, r#"{"error":"invalid_effects_query"}"#.into());
+fn parse_program_query(
+    query: Option<&str>,
+    filters: bool,
+    import: bool,
+) -> Result<(RouteAddress, ProgramQuery, ImportOptions, Option<u128>), &'static str> {
+    let invalid = || Err(r#"{"error":"invalid_effects_route"}"#);
+    let invalid_filter = || Err(r#"{"error":"invalid_effects_query"}"#);
     let Some(query) = query else { return invalid() };
     let mut group = None;
     let mut channel = None;
     let mut filter = ProgramQuery::default();
+    let mut dry_run = None;
+    let mut skip_duplicates = None;
+    let mut remap_duplicates = None;
+    let mut confirmation_token = None;
     for pair in query.split('&') {
         let Some((key, value)) = pair.split_once('=') else {
             return invalid();
@@ -408,6 +418,31 @@ fn list_effect_programs(query: Option<&str>, catalog: Option<&ProgramCatalog>) -
                 };
                 channel = Some(value);
             }
+            "dry_run" if import && dry_run.is_none() => {
+                let Ok(value) = value.parse::<bool>() else {
+                    return invalid_filter();
+                };
+                dry_run = Some(value);
+            }
+            "skip_duplicates" if import && skip_duplicates.is_none() => {
+                let Ok(value) = value.parse::<bool>() else {
+                    return invalid_filter();
+                };
+                skip_duplicates = Some(value);
+            }
+            "remap_duplicates" if import && remap_duplicates.is_none() => {
+                let Ok(value) = value.parse::<bool>() else {
+                    return invalid_filter();
+                };
+                remap_duplicates = Some(value);
+            }
+            "confirmation_token" if import && confirmation_token.is_none() => {
+                if value.len() != 32 || !value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                    return invalid_filter();
+                }
+                confirmation_token = u128::from_str_radix(value, 16).ok();
+            }
+            _ if !filters => return invalid_filter(),
             "bank_number" if filter.bank.is_none() => {
                 let Some(value) = value.parse::<u16>().ok().filter(|&value| value < 16_384) else {
                     return invalid_filter();
@@ -466,6 +501,28 @@ fn list_effect_programs(query: Option<&str>, catalog: Option<&ProgramCatalog>) -
     else {
         return invalid();
     };
+    if (skip_duplicates == Some(true) && remap_duplicates == Some(true))
+        || (dry_run == Some(true) && confirmation_token.is_some())
+    {
+        return invalid_filter();
+    }
+    Ok((
+        route,
+        filter,
+        ImportOptions {
+            dry_run: dry_run.unwrap_or(false),
+            skip_duplicates: skip_duplicates.unwrap_or(false),
+            remap_duplicates: remap_duplicates.unwrap_or(false),
+        },
+        confirmation_token,
+    ))
+}
+
+fn list_effect_programs(query: Option<&str>, catalog: Option<&ProgramCatalog>) -> (u16, String) {
+    let (route, filter, _, _) = match parse_program_query(query, true, false) {
+        Ok(parsed) => parsed,
+        Err(error) => return (400, error.into()),
+    };
     let Some(catalog) = catalog else {
         return (404, r#"{"error":"effect_graph_not_found"}"#.into());
     };
@@ -473,6 +530,95 @@ fn list_effect_programs(query: Option<&str>, catalog: Option<&ProgramCatalog>) -
         Some(entry) => (200, entry.list(route, &filter)),
         None => (404, r#"{"error":"route_not_found"}"#.into()),
     }
+}
+
+fn import_effect_programs(
+    request: &mut Request,
+    route: RouteAddress,
+    catalog: &ProgramCatalog,
+    options: ImportOptions,
+    confirmation_token: Option<u128>,
+) -> (u16, String) {
+    if request
+        .headers()
+        .iter()
+        .any(|header| header.field.equiv("Origin"))
+    {
+        return (403, r#"{"error":"origin_not_allowed"}"#.into());
+    }
+    let json = request.headers().iter().any(|header| {
+        header.field.equiv("Content-Type")
+            && header
+                .value
+                .as_str()
+                .split(';')
+                .next()
+                .is_some_and(|value| value.trim().eq_ignore_ascii_case("application/json"))
+    });
+    if !json {
+        return (415, r#"{"error":"expected_application_json"}"#.into());
+    }
+    let Some(length) = request.body_length() else {
+        return (411, r#"{"error":"content_length_required"}"#.into());
+    };
+    if length > MAX_EFFECT_IMPORT_BYTES {
+        return (413, r#"{"error":"effect_archive_too_large"}"#.into());
+    }
+    let mut bytes = vec![0; length];
+    if request.as_reader().read_exact(&mut bytes).is_err() {
+        return (400, r#"{"error":"invalid_effect_archive_body"}"#.into());
+    }
+    let (status, message) = match catalog.import(
+        route,
+        bytes,
+        options,
+        confirmation_token,
+        WRITE_TIMEOUT,
+    ) {
+        Some(ImportResult::Imported(count, report)) => {
+            return (
+                200,
+                serde_json::json!({"imported": count, "duplicates": report.duplicates, "remapped": report.remapped}).to_string(),
+            );
+        }
+        Some(ImportResult::Preview(report, token)) => {
+            return (
+                200,
+                serde_json::json!({"dry_run": true, "duplicates": report.duplicates,
+                "candidates": report.candidates, "addable": report.addable,
+                "remapped": report.remapped, "unassigned": report.unassigned,
+                "confirmation_token": format!("{token:032x}"),
+                "limit_exceeded": report.limit_exceeded})
+                .to_string(),
+            );
+        }
+        Some(ImportResult::Conflict(report)) => {
+            return (
+                409,
+                serde_json::json!({"error":"effect_destination_exists",
+                "duplicates": report.duplicates, "addable": report.addable})
+                .to_string(),
+            );
+        }
+        Some(ImportResult::Limit(report)) => {
+            return (
+                422,
+                serde_json::json!({"error":"effect_import_limit_exceeded",
+                "duplicates": report.duplicates, "addable": report.addable,
+                "remapped": report.remapped, "unassigned": report.unassigned})
+                .to_string(),
+            );
+        }
+        Some(ImportResult::ConfirmationRequired) => {
+            (409, r#"{"error":"effect_import_confirmation_required"}"#)
+        }
+        Some(ImportResult::Reconfirm) => (409, r#"{"error":"effect_import_reconfirm"}"#),
+        Some(ImportResult::Invalid) => (422, r#"{"error":"invalid_effect_archive"}"#),
+        Some(ImportResult::RouteMissing) => (404, r#"{"error":"route_not_found"}"#),
+        Some(ImportResult::Failed) => (500, r#"{"error":"effect_import_failed"}"#),
+        Some(ImportResult::Busy) | None => (503, r#"{"error":"effect_import_unavailable"}"#),
+    };
+    (status, message.into())
 }
 
 #[derive(Clone, Copy, Serialize)]
@@ -736,8 +882,36 @@ fn respond(
         .url()
         .split_once('?')
         .map_or((request.url(), None), |(path, query)| (path, Some(query)));
+    let allow = if path == EFFECT_ARCHIVE_PATH {
+        "GET, POST"
+    } else if effect_path {
+        "POST"
+    } else {
+        "GET"
+    };
     let (status, body) = if !host_ok {
         (400, r#"{"error":"invalid_host"}"#.into())
+    } else if path == EFFECT_ARCHIVE_PATH {
+        match parse_program_query(query, false, request.method() == &Method::Post) {
+            Err(error) => (400, error.into()),
+            Ok((route, _, options, confirmation_token)) => match (request.method(), catalog) {
+                (Method::Get, Some(catalog)) => match catalog.get(route) {
+                    Some(entry) => (200, entry.archive.clone()),
+                    None => (404, r#"{"error":"route_not_found"}"#.into()),
+                },
+                (Method::Post, Some(catalog)) => import_effect_programs(
+                    &mut request,
+                    route,
+                    catalog,
+                    options,
+                    confirmation_token,
+                ),
+                (Method::Get | Method::Post, None) => {
+                    (404, r#"{"error":"effect_graph_not_found"}"#.into())
+                }
+                _ => (405, r#"{"error":"method_not_allowed"}"#.into()),
+            },
+        }
     } else if path == EFFECT_PROGRAMS_PATH {
         if request.method() == &Method::Get {
             list_effect_programs(query, catalog)
@@ -806,9 +980,7 @@ fn respond(
         .with_header(Header::from_bytes("Content-Type", "application/json").unwrap())
         .with_header(Header::from_bytes("Cache-Control", "no-store").unwrap());
     if status == 405 {
-        response.add_header(
-            Header::from_bytes("Allow", if effect_path { "POST" } else { "GET" }).unwrap(),
-        );
+        response.add_header(Header::from_bytes("Allow", allow).unwrap());
     }
     if status == 503 {
         response.add_header(Header::from_bytes("Retry-After", "1").unwrap());

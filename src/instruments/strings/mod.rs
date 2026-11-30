@@ -4,6 +4,9 @@ use std::f32::consts::TAU;
 use crate::ramp::Ramp;
 
 mod body;
+mod profile;
+use profile::Profile;
+pub use profile::StringModel;
 mod room;
 mod waveguide;
 use body::BodyResonance;
@@ -59,6 +62,7 @@ struct Voice {
     phase: [f32; 3],
     vibrato: [f32; 3],
     variation: f32,
+    bridge_hz: f32,
     excitation: [f32; PARTIALS],
     weights: [f32; PARTIALS],
     partials: usize,
@@ -86,6 +90,7 @@ impl Voice {
         phase: [0.0; 3],
         vibrato: [0.0; 3],
         variation: 0.0,
+        bridge_hz: 2550.0,
         excitation: [0.0; PARTIALS],
         weights: [0.0; PARTIALS],
         partials: 0,
@@ -105,6 +110,7 @@ impl Voice {
         articulation: Articulation,
         rate: f32,
         variation: f32,
+        profile: &Profile,
     ) -> Self {
         let frequency = note_frequency(note);
         let (peak, attack, natural_decay, contact_time) = match articulation {
@@ -136,9 +142,10 @@ impl Voice {
                 0.75 + 0.18 * variation,
             ],
             variation,
-            attack: smoothing(rate, attack),
+            bridge_hz: profile.bridge_hz,
+            attack: smoothing(rate, attack * profile.attack_scale),
             natural_decay: if natural_decay > 0.0 {
-                smoothing(rate, natural_decay)
+                smoothing(rate, natural_decay * profile.pluck_decay_scale)
             } else {
                 0.0
             },
@@ -149,8 +156,13 @@ impl Voice {
         for (index, excitation) in voice.excitation.iter_mut().enumerate() {
             let harmonic = (index + 1) as f32;
             *excitation = if articulation == Articulation::Pizzicato {
-                let position = 0.17 + 0.023 * variation;
-                (harmonic * position * std::f32::consts::PI).sin() / harmonic.powf(1.15)
+                let position = profile.pluck_position + 0.023 * variation;
+                let falloff = if profile.body.is_some() {
+                    harmonic * harmonic
+                } else {
+                    harmonic.powf(1.15)
+                };
+                (harmonic * position * std::f32::consts::PI).sin() / falloff
             } else {
                 let phase = if index % 2 == 0 { 1.0 } else { -1.0 };
                 phase * (0.83 + 0.17 * velocity).powf(harmonic - 1.0) / harmonic.powf(0.84)
@@ -164,7 +176,9 @@ impl Voice {
         self.partials = partial_count(self.frequency, rate);
         for index in 0..self.partials {
             let hz = self.frequency * (index + 1) as f32;
-            let bridge = 1.0 + 0.32 / (1.0 + ((hz - 2550.0) / 900.0).powi(2));
+            let bridge = 1.0
+                + 0.32
+                    / (1.0 + ((hz - self.bridge_hz) / (self.bridge_hz * (900.0 / 2550.0))).powi(2));
             self.weights[index] = self.excitation[index] * bridge;
         }
         // Fade the final partial before it crosses the cutoff during a glide.
@@ -405,8 +419,9 @@ fn smoothing(rate: f32, seconds: f32) -> f32 {
 }
 
 pub struct StringsDSP {
-    voices: [Voice; VOICES],
-    waveguides: [Waveguide; VOICES],
+    voices: Box<[Voice]>,
+    waveguides: Box<[Waveguide]>,
+    profile: Profile,
     waveguide_enabled: bool,
     rate: f32,
     sustain: bool,
@@ -436,18 +451,20 @@ pub struct StringsDSP {
 }
 
 impl StringsDSP {
-    pub(super) fn new(rate: f64) -> Self {
+    pub(super) fn new(rate: f64, model: StringModel) -> Self {
         let rate = if rate.is_finite() {
             rate.clamp(44_100.0, 384_000.0) as f32
         } else {
             44_100.0
         };
+        let profile = model.profile();
+        let voices = if profile.body.is_some() { 8 } else { VOICES };
         Self {
-            voices: [Voice::SILENT; VOICES],
+            voices: vec![Voice::SILENT; voices].into_boxed_slice(),
             waveguides: {
-                let minimum_pitch = note_frequency(0) * 430.0 / 440.0 * 0.885;
+                let minimum_pitch = note_frequency(profile.low) * 430.0 / 440.0 * 0.885;
                 let length = ((rate / minimum_pitch).ceil() as usize + 2).next_power_of_two();
-                std::array::from_fn(|_| Waveguide::new(length))
+                (0..voices).map(|_| Waveguide::new(length)).collect()
             },
             waveguide_enabled: true,
             rate,
@@ -457,14 +474,14 @@ impl StringsDSP {
             legato_voice: None,
             legato_keys: [0; 128],
             legato_count: 0,
-            bow_position: 0.75,
-            bow_target: 0.75,
+            bow_position: profile.bow_position,
+            bow_target: profile.bow_position,
             bow_table: std::array::from_fn(|index| {
                 bow_response(index as f32 / (BOW_POSITIONS - 1) as f32)
             }),
 
-            brightness: 0.45,
-            brightness_target: 0.45,
+            brightness: profile.brightness,
+            brightness_target: profile.brightness,
             reverb: 0.30,
             reverb_target: 0.30,
             expression: 1.0,
@@ -472,7 +489,8 @@ impl StringsDSP {
             control_smoothing: smoothing(rate, 0.018),
             fast_release: 1.0 - smoothing(rate, 0.009),
             room: Room::new(rate),
-            body: BodyResonance::new(rate),
+            body: BodyResonance::new(rate, profile.body),
+            profile,
             performance: PERFORMANCE_DEFAULTS,
             performance_targets: PERFORMANCE_DEFAULTS,
             pitch: Ramp::new(1.0),
@@ -482,7 +500,10 @@ impl StringsDSP {
     }
 
     pub(super) fn note_on(&mut self, note: u32, velocity: f32, pizzicato: bool) {
-        if note > 127 || !velocity.is_finite() || velocity <= 0.0 {
+        if !(self.profile.low..=self.profile.high).contains(&note)
+            || !velocity.is_finite()
+            || velocity <= 0.0
+        {
             return;
         }
         let articulation = if pizzicato {
@@ -539,7 +560,14 @@ impl StringsDSP {
         self.strike = self.strike.wrapping_add(1);
         let seed = self.strike.wrapping_mul(0x9e37_79b9) ^ note.wrapping_mul(0x85eb_ca6b);
         let variation = ((seed >> 16) as f32 / 32767.5) - 1.0;
-        self.voices[slot] = Voice::new(note, velocity.min(1.0), articulation, self.rate, variation);
+        self.voices[slot] = Voice::new(
+            note,
+            velocity.min(1.0),
+            articulation,
+            self.rate,
+            variation,
+            &self.profile,
+        );
         self.waveguides[slot].start(self.waveguide_enabled && articulation == Articulation::Bowed);
     }
 
@@ -584,6 +612,9 @@ impl StringsDSP {
         }
         for voice in &mut self.voices {
             if voice.note == note && voice.gate == Gate::Held {
+                if self.profile.body.is_some() && voice.articulation == Articulation::Pizzicato {
+                    continue;
+                }
                 voice.gate = if self.sustain {
                     Gate::Pedal
                 } else {
@@ -640,10 +671,13 @@ impl StringsDSP {
         let lookup = self.bow_position * (BOW_POSITIONS - 1) as f32;
         let index = (lookup as usize).min(BOW_POSITIONS - 2);
         let fraction = lookup - index as f32;
-        let bow = std::array::from_fn(|partial| {
-            let a = self.bow_table[index][partial];
-            a + (self.bow_table[index + 1][partial] - a) * fraction
-        });
+        let mut bow = None;
+        let bow_response = || {
+            std::array::from_fn(|partial| {
+                let a = self.bow_table[index][partial];
+                a + (self.bow_table[index + 1][partial] - a) * fraction
+            })
+        };
 
         for (value, target) in self.performance.iter_mut().zip(self.performance_targets) {
             *value += (target - *value) * self.control_smoothing;
@@ -704,7 +738,7 @@ impl StringsDSP {
                         brightness,
                         self.fast_release,
                         noise,
-                        &bow,
+                        bow.get_or_insert_with(bow_response),
                         &performance,
                     )
                 };
@@ -712,14 +746,20 @@ impl StringsDSP {
                 mix[0] += left;
                 mix[1] += right;
                 // Use the live frequency after stepping any legato pitch glide.
-                let weights = BodyResonance::weights(voice.frequency * performance.tuning_ratio);
-                for (input, weight) in body_inputs.iter_mut().zip(weights) {
-                    input[0] += left * weight;
-                    input[1] += right * weight;
+                if self.profile.body.is_none() {
+                    let weights =
+                        BodyResonance::weights(voice.frequency * performance.tuning_ratio);
+                    for (input, weight) in body_inputs.iter_mut().zip(weights) {
+                        input[0] += left * weight;
+                        input[1] += right * weight;
+                    }
                 }
             }
         }
 
+        if self.profile.body.is_some() {
+            body_inputs[0] = mix;
+        }
         for (direct, body) in mix.iter_mut().zip(self.body.render(body_inputs)) {
             *direct += body * body_mix;
         }

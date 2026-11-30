@@ -6,6 +6,8 @@ cargo run --release --locked --bin synth -- \
   --instrument strings --chorus-mix 0.20 --reverb-mix 0.15 --sample-rate 48000
 ```
 
+[サンプラーの録音・編集・再生 / Sampler recording, editing, and playback / 采样器录音、编辑与播放](sampler.md)
+
 ## 日本語
 
 Pi 5 で実行し、MIDI ポート名と DAC 名を環境に合わせて変更してください。UMP 入力では同じ音源とエフェクトのオプションを `--ump` に追加できます。音源は起動時に選択され、各 UMP ルートが独立した状態を持ちます。
@@ -61,3 +63,150 @@ The engines use the 44.1–384 kHz ALSA path. Listening comparisons and Pi 5 mea
 音源使用 44.1–384 kHz ALSA 路径。音色对比以及 Pi 5 上 384 kHz 的复音数、xrun 和 CPU 负荷仍待验证。使用 `--effects-graph` 加载更多 Synth 效果及连接图。 [使用说明](effects-graph.md)
 
 [Piano F1 MIT license](../engines/piano/LICENSE) · [Roadmap](roadmap.md)
+
+## オーケストラ物理モデル / Orchestral physical models / 管弦乐物理模型
+
+```sh
+cargo run --release --locked --bin synth -- \
+  --midi-names "Controller name" "Port name" hw:CARD=USB,DEV=0 \
+  --instrument clarinet --sample-rate 384000
+```
+
+| 楽器群 / Family / 类别 | `--instrument` |
+| --- | --- |
+| 木管 / Woodwinds / 木管 | `flute`, `clarinet`, `oboe`, `bassoon` |
+| 金管 / Brass / 铜管 | `trumpet`, `horn`, `trombone`, `tuba` |
+| 打楽器 / Percussion / 打击乐 | `timpani`, `snare-drum`, `bass-drum`, `xylophone`, `glockenspiel`, `cymbal` |
+
+木管・金管は管の反射を遅延線で表現し、ジェット、リード、唇に着想を得た励振特性を切り替えます。CC2 は息の強さ、CC74 は管の音色、CC64 はサステイン、ピッチベンドは±2半音です。打楽器は打鍵で複数の共鳴を励振し、ベロシティに応じて打撃の強さと硬さを変えます。Note Off 後も自然に減衰します。
+
+Woodwinds and brass model bore reflections with delay lines and jet-, reed-, or lip-inspired excitation. CC2 controls breath pressure, CC74 controls tone, CC64 controls sustain, and pitch bend spans ±2 semitones. Percussion triggers damped resonators with velocity-dependent strike strength and hardness. A strike continues to decay after Note Off.
+
+木管和铜管用延迟线模拟管内反射，并使用参考气流、簧片或嘴唇的激励特性。CC2 控制气息，CC74 控制音色，CC64 控制延音，弯音范围为 ±2 个半音。打击乐由击键激发多个衰减共鸣，力度影响敲击强度和硬度。收到 Note Off 后仍自然衰减。
+
+各エンジンの同時発音はルートごとに最大8音で、描画中にボイスや共鳴バッファを確保する処理はありません。これらは初期の近似モデルです。楽器ごとの音域、指使い、奏法、実測音色との比較、および Pi 5 上での384 kHz時の負荷は今後の検証対象です。
+
+Each engine has eight voices per route and prepares voice and resonance storage before rendering. These are initial approximations. Instrument ranges, fingering, articulations, comparisons with recorded instruments, and 384 kHz performance on Pi 5 remain to be validated.
+
+各引擎在每条路由支持最多八个发音，且在渲染前分配发音和共鸣存储。这些是初步近似模型。各乐器的音域、指法、奏法、与实录音色的比较以及 Pi 5 上 384 kHz 的运行负荷仍待验证。
+
+### 独奏弦 / Solo strings / 独奏弦乐
+
+| 楽器 / Instrument / 乐器 | `--instrument` | モデルの実音域 / Modeled sounding range / 模型实际音域 |
+| --- | --- | --- |
+| ヴァイオリン / Violin / 小提琴 | `violin` | G3–E7 (55–100) |
+| ヴィオラ / Viola / 中提琴 | `viola` | C3–A6 (48–93) |
+| チェロ / Cello / 大提琴 | `cello` | C2–C6 (36–84) |
+| コントラバス / Double bass / 低音提琴 | `double-bass` | E1–C5 (28–72) |
+
+4楽器は共通の弓弦ウェーブガイドを使い、胴の共鳴周波数と減衰、駒の応答、弓の立ち上がり、はじく位置を楽器ごとに変更します。表はこの実装の演奏範囲です。コントラバスも実音の MIDI ノートを入力します。各ルートで最大8音を処理し、対応音域に合わせて遅延線を起動時に確保します。
+
+The four instruments share a bowed-string waveguide with individual body modes and decay times, bridge response, bow attack, and pluck points. The table lists the playable ranges of these models. Send sounding-pitch MIDI notes for the double bass as well. Each route supports up to eight voices and sizes its delay storage for the range at startup.
+
+四种乐器共用弓弦波导，并分别配置琴体共鸣频率与衰减、琴桥响应、起弓时间和拨弦位置。表内为模型的可演奏音域。低音提琴也使用实际音高的 MIDI 音符。各路由最多支持八音复音，启动时按所需音域分配延迟线。
+
+| MIDI CC | 操作 / Action / 操作 |
+| --- | --- |
+| 1 | 表現 / Expression / 表情 |
+| 64 | サステイン / Sustain / 延音 |
+| 68 | レガート。押鍵が重なると同じ弓弦の状態で音程を移す / Legato. Overlapping keys retune the same sounding string / 连奏。重叠按键在同一发音弦上变调 |
+| 74 | 明るさ / Brightness / 亮度 |
+| 80 | ピチカート。Note Off 後も自然に減衰 / Pizzicato. Plucks decay after Note Off / 拨弦。收到 Note Off 后自然衰减 |
+| 81 | スピッカート / Spiccato / 跳弓 |
+
+従来の弦セクションは `--instrument strings` で選択できます。独奏弦の共鳴値は初期調整値です。録音との比較と Pi 5 実機での384 kHz測定は保留です。
+
+Use `--instrument strings` for the existing section. The solo resonances are initial voicings. Comparison with recordings and measurement at 384 kHz on Pi 5 remain pending.
+
+原有弦乐组使用 `--instrument strings`。独奏弦乐的共鸣使用初始调校值。实录对比与 Pi 5 上的 384 kHz 测量仍待验证。
+
+### 木管の音域・運指と奏法 / Woodwind ranges, fingering, and articulation / 木管音域、指法与奏法
+
+| 楽器 / Instrument / 乐器 | `--instrument` | モデルの実音域 / Modeled sounding range / 模型实际音域 |
+| --- | --- | --- |
+| フルート / Flute / 长笛 | `flute` | C4–D7 (60–98) |
+| クラリネット / Clarinet / 单簧管 | `clarinet` | D3–B♭6 (50–94) |
+| オーボエ / Oboe / 双簧管 | `oboe` | B♭3–A6 (58–93) |
+| ファゴット / Bassoon / 巴松管 | `bassoon` | B♭1–E5 (34–76) |
+
+表はこの実装の演奏範囲です。MIDI の入力には実音を使います。ノートから音孔の開口とレジスターを選び、管の損失、励振、音孔からの放射を変えます。運指は音響上の近似で、個々のキーや替え指はモデル化していません。
+
+These are the playable ranges of the models. Send MIDI notes at sounding pitch. Notes select effective vent openings and registers that change bore loss, excitation, and tone-hole radiation. Fingering is an acoustic approximation. Individual keys and alternate fingerings remain outside this model.
+
+表内为模型的可演奏音域。请发送实际音高的 MIDI 音符。音符选择等效开孔和音区，改变管内损耗、激励和音孔辐射。指法为声学近似，暂未建模单个按键和替代指法。
+
+| MIDI | 操作 / Action / 操作 |
+| --- | --- |
+| CC2 | 息の強さ / Breath pressure / 气息强度 |
+| CC64 | サステイン / Sustain / 延音 |
+| CC68 | レガートのオン・オフ / Legato on/off / 连奏开关 |
+| CC73 | タンギングの強さ / Tongue attack strength / 吐音强度 |
+| CC74 | 管の明るさ / Bore brightness / 管体亮度 |
+| Note On velocity | 息の立ち上がりとタンギングの強弱 / Attack and tongue emphasis / 起音及吐音强弱 |
+
+レガートをオンにしてから押鍵を重ねると、同じ管の状態を引き継ぎながら新しい音程と運指へ移ります。最後の鍵を離すと、前に押した鍵が残っていればその音に戻ります。同音の再打鍵ではタンギングが入ります。音域に合わせて遅延線を確保し、ノートごとの係数は起動時に計算します。
+
+With legato enabled, overlapping notes glide to the new pitch and fingering while keeping the bore history. Releasing the latest key returns to the previous held note. Repeated strikes of the same note trigger tonguing. Delay storage is sized to the playable range and per-note coefficients are computed at startup.
+
+启用连奏后，重叠音符在保留管内历史的同时滑到新的音高和指法。松开最新按键时回到仍按住的前一个音。同音重复击键触发吐音。启动时按音域分配延迟线并预计算逐音符系数。
+
+### 金管の管長と奏法 / Brass tube length and articulation / 铜管管长与奏法
+
+| 楽器 / Instrument / 乐器 | `--instrument` | 基準実音域 / Base sounding range / 基准实际音域 |
+| --- | --- | --- |
+| トランペット / Trumpet / 小号 | `trumpet` | F♯3–C6 (54–84) |
+| ホルン / Horn / 圆号 | `horn` | B♭1–F5 (34–77) |
+| トロンボーン / Trombone / 长号 | `trombone` | E2–C5 (40–72) |
+| チューバ / Tuba / 大号 | `tuba` | C1–F4 (24–65) |
+
+MIDI ノートは開放バルブ・第1ポジションでの基準実音です。バルブとスライドは管を延長し、発音中の基準音を下げます。押鍵の音域は表の範囲です。唇の共鳴とベルの放射は楽器ごとに異なり、息の強さは音量と励振による倍音の出方を変えます。
+
+Send the base sounding pitch with valves open or the slide in first position. Valve and slide controls lengthen the bore and lower the sounding pitch, including while notes are held. The table gives the accepted Note On range. Lip resonance and bell radiation vary by instrument. Breath pressure changes both level and harmonic content.
+
+发送开阀或滑管处于第一把位时的基准实际音高。按阀或拉出滑管会延长管长并降低实际音高，持续发音时也可操作。表内为可接收的 Note On 音域。唇振共鸣及喇叭口辐射因乐器而异，气息会改变响度及谐波成分。
+
+| MIDI CC | 操作 / Action / 操作 |
+| --- | --- |
+| 2 | 息の強さ / Breath pressure / 气息强度 |
+| 3, 14, 15 | バルブ1、2、3のオン・オフ / Valve switches 1, 2, 3 / 第一、二、三阀开关 |
+| 4 | トロンボーンの連続スライド / Continuous trombone slide / 长号连续滑管 |
+| 64, 68 | サステインとレガート / Sustain and legato / 延音与连奏 |
+| 73, 74 | タンギングと明るさ / Tongue attack and brightness / 吐音强度与亮度 |
+| 121 | コントローラーを初期値に戻す / Reset controllers / 重置控制器 |
+
+トランペット、ホルン、チューバは3バルブの近似モデルです。単独では順に約2、1、3半音下がり、同時押しでは延長分を加算します。トロンボーンは CC4 の最小値が第1ポジション、最大値が第7ポジション相当で約6半音下がります。レガートで押鍵を重ねると再タンギングを省き、唇と管の振動を引き継ぎます。同音の再打鍵ではタンギングが入ります。
+
+The trumpet, horn, and tuba use a simplified three-valve model. Individually the valves lower pitch by about two, one, and three semitones. Combinations add tube lengths. Trombone CC4 spans first to seventh position, about six semitones. Overlapping notes in legato retain lip and bore vibration without triggering a new tongue attack. Repeated notes trigger tonguing.
+
+小号、圆号与大号采用简化的三阀模型。单独操作时分别降低约二、一、三个半音。组合按阀时叠加延长管的长度。长号 CC4 从第一把位连续移动到第七把位，跨度约六个半音。连奏时重叠音符保留唇振和管内振动，不重新吐音。同音重复触发吐音。
+
+管長変更の設計資料 / Tube-length references / 管长设计参考
+
+[Yamaha Trumpet](https://www.yamaha.com/en/musical_instrument_guide/trumpet/mechanism/mechanism002.html) · [Yamaha Trombone](https://www.yamaha.com/en/musical_instrument_guide/trombone/mechanism/mechanism004.html)
+
+### 打楽器の打点と奏法 / Percussion strike position and articulation / 打击乐击打位置与奏法
+
+| 楽器 / Instrument / 乐器 | `--instrument` | モデル / Model / 模型 |
+| --- | --- | --- |
+| ティンパニ / Timpani / 定音鼓 | `timpani` | 膜と胴の調律された共鳴 / Tuned head and kettle resonances / 鼓膜与鼓腔的定音共鸣 |
+| スネアドラム / Snare drum / 小军鼓 | `snare-drum` | 表裏の膜の共鳴と響き線 / Coupled head modes and snare-wire rattle / 双层鼓膜与响弦声 |
+| バスドラム / Bass drum / 大鼓 | `bass-drum` | 膜の低域共鳴とビーターの打音 / Low head modes and beater attack / 鼓膜低频共鸣与鼓槌起音 |
+| シンバル / Cymbal / 镲片 | `cymbal` | 金属板の非調和共鳴と広帯域の減衰 / Inharmonic plate modes and broadband decay / 金属板非谐共鸣与宽频衰减 |
+
+| MIDI | 操作 / Action / 操作 |
+| --- | --- |
+| CC65 | ロールのオン・オフ / Roll on/off / 滚奏开关 |
+| CC69 | ミュート・チョーク / Mute or choke / 制音 |
+| CC71 | ロール速度、毎秒6〜30打 / Roll speed, 6–30 strikes/s / 滚奏速度，每秒 6 至 30 击 |
+| CC75 | 打点、中央から外周へ / Strike position from center to edge / 击打位置，从中心到边缘 |
+| Note On velocity | 打撃の強さと高域の出方 / Strike force and brightness / 击打力度与亮度 |
+
+CC65 をオンにして鍵を押し続けると、打点と強さを交互に変えながらロールします。Note Off や CC65 オフで連打を止め、余韻は自然に減衰します。CC69 をオンにすると鳴っている音を短く減衰させ、新しい打撃も短い音になります。オフに戻すと次の打撃から通常の余韻に戻ります。ティンパニは MIDI の実音で調律し、スネア・バスドラム・シンバルはノートに応じてモデル内の範囲で音色を変えます。
+
+Enable CC65 before holding a key to roll with alternating strike positions and forces. Note Off or CC65 off stops the strikes and lets the resonance decay. CC69 damps sounding voices and shortens subsequent strikes until released. The timpani follows MIDI sounding pitch. Snare drum, bass drum, and cymbal vary their tuning within bounded ranges across the keyboard.
+
+开启 CC65 后按住音符可滚奏，交替改变击打位置和力度。Note Off 或关闭 CC65 后停止连续击打，余音自然衰减。开启 CC69 会缩短正在发声和后续击打的衰减，关闭后下一次击打恢复正常余音。定音鼓按 MIDI 实际音高定音，其余三种模型随音符在有限范围内改变调音。
+
+膜・金属板と打点の資料 / Membrane, plate, and strike-position references / 鼓膜、金属板与击打位置参考
+
+[Fletcher, The nonlinear physics of musical instruments](https://www.phys.unsw.edu.au/music/people/publications/Fletcher1999a.pdf) · [Yamaha Timpani](https://www.yamaha.com/en/musical_instrument_guide/timpani/play/play003.html)

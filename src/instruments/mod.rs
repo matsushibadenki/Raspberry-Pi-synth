@@ -1,13 +1,22 @@
-//! Hardware-independent instruments adapted from the standalone DSP engines.
+//! Hardware-independent synthesis and physical-modeling instruments.
 
 pub(crate) mod analog;
+mod percussion;
 mod spectral;
 mod strings;
+pub use strings::StringModel;
+mod brass;
+mod winds;
+mod woodwinds;
+pub use percussion::{PercussionEngine, PercussionModel};
+pub use winds::{WindEngine, WindModel};
 
 use piano_engine::{design::Unison, engine::Engine};
 
 use crate::audio::StereoFrame;
 use crate::midi::{ControlValue, Message, centered};
+use crate::sampler::{Bank, Sampler};
+use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum InstrumentKind {
@@ -16,7 +25,11 @@ pub enum InstrumentKind {
     Piano,
     Spectral,
     Strings,
+    SoloString(StringModel),
     Analog,
+    Wind(WindModel),
+    Percussion(PercussionModel),
+    Sampler,
 }
 
 impl InstrumentKind {
@@ -26,7 +39,26 @@ impl InstrumentKind {
             "piano" => Some(Self::Piano),
             "spectral" => Some(Self::Spectral),
             "strings" => Some(Self::Strings),
+            "violin" => Some(Self::SoloString(StringModel::Violin)),
+            "viola" => Some(Self::SoloString(StringModel::Viola)),
+            "cello" => Some(Self::SoloString(StringModel::Cello)),
+            "double-bass" | "contrabass" => Some(Self::SoloString(StringModel::DoubleBass)),
+            "sampler" => Some(Self::Sampler),
             "analog" => Some(Self::Analog),
+            "flute" => Some(Self::Wind(WindModel::Flute)),
+            "clarinet" => Some(Self::Wind(WindModel::Clarinet)),
+            "oboe" => Some(Self::Wind(WindModel::Oboe)),
+            "bassoon" => Some(Self::Wind(WindModel::Bassoon)),
+            "trumpet" => Some(Self::Wind(WindModel::Trumpet)),
+            "horn" => Some(Self::Wind(WindModel::Horn)),
+            "trombone" => Some(Self::Wind(WindModel::Trombone)),
+            "tuba" => Some(Self::Wind(WindModel::Tuba)),
+            "snare-drum" => Some(Self::Percussion(PercussionModel::SnareDrum)),
+            "bass-drum" => Some(Self::Percussion(PercussionModel::BassDrum)),
+            "timpani" => Some(Self::Percussion(PercussionModel::Timpani)),
+            "xylophone" => Some(Self::Percussion(PercussionModel::Xylophone)),
+            "glockenspiel" => Some(Self::Percussion(PercussionModel::Glockenspiel)),
+            "cymbal" => Some(Self::Percussion(PercussionModel::Cymbal)),
             _ => None,
         }
     }
@@ -36,9 +68,12 @@ enum EngineState {
     Piano(Box<Engine>),
     Spectral(Box<spectral::SpectralDSP>),
     Strings(Box<strings::StringsDSP>),
+    Wind(Box<WindEngine>),
+    Percussion(Box<PercussionEngine>),
+    Sampler(Box<Sampler>),
 }
 
-/// Stereo renderers for physical piano, spectral synthesis, and bowed strings.
+/// MIDI event handling and stereo rendering for the selected instrument.
 pub struct StereoInstrument {
     engine: EngineState,
     held: [u32; 128],
@@ -52,10 +87,10 @@ impl StereoInstrument {
         if !(44_100..=384_000).contains(&rate) {
             return None;
         }
-        let rate = f64::from(rate);
+        let rate_hz = f64::from(rate);
         let engine = match kind {
             InstrumentKind::Piano => {
-                let mut engine = Engine::with_unison(rate, Unison::Acoustic);
+                let mut engine = Engine::with_unison(rate_hz, Unison::Acoustic);
                 engine.gain = 0.013;
                 engine.set_hardness(0.45);
                 engine.room_amount = 0.3;
@@ -64,19 +99,41 @@ impl StereoInstrument {
                 EngineState::Piano(Box::new(engine))
             }
             InstrumentKind::Spectral => {
-                EngineState::Spectral(Box::new(spectral::SpectralDSP::new(rate)))
+                EngineState::Spectral(Box::new(spectral::SpectralDSP::new(rate_hz)))
             }
-            InstrumentKind::Strings => {
-                EngineState::Strings(Box::new(strings::StringsDSP::new(rate)))
+            InstrumentKind::Strings => EngineState::Strings(Box::new(strings::StringsDSP::new(
+                rate_hz,
+                StringModel::Section,
+            ))),
+            InstrumentKind::SoloString(model) => {
+                EngineState::Strings(Box::new(strings::StringsDSP::new(rate_hz, model)))
             }
-            InstrumentKind::Basic | InstrumentKind::Analog => return None,
+            InstrumentKind::Wind(model) => {
+                EngineState::Wind(Box::new(WindEngine::new(rate, model)?))
+            }
+            InstrumentKind::Percussion(model) => {
+                EngineState::Percussion(Box::new(PercussionEngine::new(rate, model)?))
+            }
+            InstrumentKind::Basic | InstrumentKind::Analog | InstrumentKind::Sampler => {
+                return None;
+            }
         };
-        Some(Self {
+        Some(Self::with_engine(engine))
+    }
+
+    pub fn new_sampler(bank: Arc<Bank>, rate: u32) -> Option<Self> {
+        Some(Self::with_engine(EngineState::Sampler(Box::new(
+            Sampler::new(bank, rate)?,
+        ))))
+    }
+
+    fn with_engine(engine: EngineState) -> Self {
+        Self {
             engine,
             held: [0; 128],
             pizzicato: false,
             soft_pedal: false,
-        })
+        }
     }
 
     pub fn apply_midi(&mut self, message: Message) {
@@ -115,6 +172,9 @@ impl StereoInstrument {
             EngineState::Piano(engine) => engine.active_voices(),
             EngineState::Spectral(engine) => engine.active_voice_count(),
             EngineState::Strings(engine) => engine.active_voice_count(),
+            EngineState::Wind(engine) => engine.active_voice_count(),
+            EngineState::Percussion(engine) => engine.active_voice_count(),
+            EngineState::Sampler(engine) => engine.active_voice_count(),
         }
     }
 
@@ -124,6 +184,9 @@ impl StereoInstrument {
             EngineState::Piano(engine) => engine.all_off(),
             EngineState::Spectral(engine) => engine.reset(),
             EngineState::Strings(engine) => engine.all_off(),
+            EngineState::Wind(engine) => engine.reset(),
+            EngineState::Percussion(engine) => engine.reset(),
+            EngineState::Sampler(engine) => engine.reset(),
         }
     }
 
@@ -138,6 +201,9 @@ impl StereoInstrument {
                 }
             }
             EngineState::Spectral(engine) => engine.render(frames),
+            EngineState::Wind(engine) => engine.render(frames),
+            EngineState::Percussion(engine) => engine.render(frames),
+            EngineState::Sampler(engine) => engine.render(frames),
             EngineState::Strings(engine) => {
                 for frame in frames {
                     *frame = engine.render_frame();
@@ -165,6 +231,9 @@ impl StereoInstrument {
             EngineState::Strings(engine) => {
                 engine.note_on(u32::from(note), velocity as f32, self.pizzicato);
             }
+            EngineState::Wind(engine) => engine.note_on(note, velocity),
+            EngineState::Percussion(engine) => engine.note_on(note, velocity),
+            EngineState::Sampler(engine) => engine.note_on(note, velocity),
         }
     }
 
@@ -187,6 +256,9 @@ impl StereoInstrument {
             EngineState::Piano(engine) => engine.note_off(note),
             EngineState::Spectral(engine) => engine.note_off(note),
             EngineState::Strings(engine) => engine.note_off(note as u32),
+            EngineState::Wind(engine) => engine.note_off(note as u8),
+            EngineState::Percussion(engine) => engine.note_off(note as u8),
+            EngineState::Sampler(engine) => engine.note_off(note as u8),
         }
     }
 
@@ -206,6 +278,8 @@ impl StereoInstrument {
             EngineState::Piano(_) => {}
             EngineState::Spectral(engine) => engine.set_pitch_ratio(ratio),
             EngineState::Strings(engine) => engine.set_pitch_ratio(ratio),
+            EngineState::Wind(engine) => engine.set_pitch_ratio(ratio),
+            EngineState::Percussion(_) | EngineState::Sampler(_) => {}
         }
     }
 
@@ -214,12 +288,36 @@ impl StereoInstrument {
             self.control(64, ControlValue::Midi1(0));
             self.bend(0.0);
             self.soft_pedal = false;
+            if let EngineState::Wind(engine) = &mut self.engine {
+                engine.set_pressure(0.6);
+                engine.set_tone(0.5);
+                engine.set_legato(false);
+                engine.set_tongue(0.65);
+                engine.reset_tube();
+            }
+            if let EngineState::Percussion(engine) = &mut self.engine {
+                engine.reset_controllers();
+            }
             return;
         }
         match (number, &mut self.engine) {
             (64, EngineState::Piano(engine)) => engine.set_pedal_position(value.unit()),
             (64, EngineState::Spectral(engine)) => engine.sustain(value.unit() as f32),
             (64, EngineState::Strings(engine)) => engine.sustain(value.unit() as f32),
+            (64, EngineState::Sampler(engine)) => engine.sustain(value.is_on()),
+            (64, EngineState::Wind(engine)) => engine.sustain(value.is_on()),
+            (2, EngineState::Wind(engine)) => engine.set_pressure(value.unit()),
+            (3, EngineState::Wind(engine)) => engine.set_valve(0, value.is_on()),
+            (14, EngineState::Wind(engine)) => engine.set_valve(1, value.is_on()),
+            (15, EngineState::Wind(engine)) => engine.set_valve(2, value.is_on()),
+            (4, EngineState::Wind(engine)) => engine.set_slide(value.unit()),
+            (68, EngineState::Wind(engine)) => engine.set_legato(value.is_on()),
+            (73, EngineState::Wind(engine)) => engine.set_tongue(value.unit()),
+            (74, EngineState::Wind(engine)) => engine.set_tone(value.unit()),
+            (65, EngineState::Percussion(engine)) => engine.set_roll(value.is_on()),
+            (69, EngineState::Percussion(engine)) => engine.set_mute(value.is_on()),
+            (71, EngineState::Percussion(engine)) => engine.set_roll_speed(value.unit()),
+            (75, EngineState::Percussion(engine)) => engine.set_strike_position(value.unit()),
             (67, _) => self.soft_pedal = value.is_on(),
             (1, EngineState::Spectral(engine)) => engine.set_motion(value.unit() as f32),
             (74, EngineState::Spectral(engine)) => engine.set_tilt(value.unit() as f32),

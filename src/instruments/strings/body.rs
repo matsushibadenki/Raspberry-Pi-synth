@@ -1,4 +1,6 @@
-//! Stereo body resonators excited by the pitch range of each sounding string.
+//! Stereo body resonators for a section or an individual instrument.
+
+use super::profile::BodyProfile;
 
 // Center frequency in Hz, time to decay by 60 dB in seconds, and signed gain.
 // These profiles are voiced by hand for the section's low, middle and high notes.
@@ -30,17 +32,26 @@ const PROFILES: [[(f32, f32, f32); 6]; 3] = [
 ];
 
 pub(super) struct BodyResonance {
-    modes: [[[Mode; 6]; 2]; 3],
+    modes: Box<[[[Mode; 6]; 2]]>,
 }
 
 impl BodyResonance {
-    pub(super) fn new(rate: f32) -> Self {
+    pub(super) fn new(rate: f32, solo: Option<BodyProfile>) -> Self {
+        let profiles = solo.as_slice();
+        let profiles = if profiles.is_empty() {
+            &PROFILES[..]
+        } else {
+            profiles
+        };
         Self {
-            modes: PROFILES.map(|profile| {
-                [0.96, 1.04].map(|spread| {
-                    profile.map(|(hz, decay, gain)| Mode::new(rate, hz * spread, decay, gain))
+            modes: profiles
+                .iter()
+                .map(|profile| {
+                    [0.96, 1.04].map(|spread| {
+                        profile.map(|(hz, decay, gain)| Mode::new(rate, hz * spread, decay, gain))
+                    })
                 })
-            }),
+                .collect(),
         }
     }
 
@@ -76,11 +87,11 @@ impl BodyResonance {
 
 /// Unity-peak bandpass with a pole radius set by the decay time.
 struct Mode {
-    gain: f32,
-    b0: f32,
-    a1: f32,
-    a2: f32,
-    state: [f32; 2],
+    gain: f64,
+    b0: f64,
+    a1: f64,
+    a2: f64,
+    state: [f64; 2],
 }
 
 impl Mode {
@@ -90,20 +101,20 @@ impl Mode {
         let radius_squared = radius * radius;
         let cosine = (std::f64::consts::TAU * f64::from(frequency) / rate).cos();
         Self {
-            gain,
-            b0: (0.5 * (1.0 - radius_squared)) as f32,
-            a1: (-(1.0 + radius_squared) * cosine) as f32,
-            a2: radius_squared as f32,
+            gain: f64::from(gain),
+            b0: 0.5 * (1.0 - radius_squared),
+            a1: -(1.0 + radius_squared) * cosine,
+            a2: radius_squared,
             state: [0.0; 2],
         }
     }
 
     fn sample(&mut self, input: f32) -> f32 {
-        let feed = self.b0 * input;
+        let feed = self.b0 * f64::from(input);
         let output = feed + self.state[0];
         self.state[0] = self.state[1] - self.a1 * output;
         self.state[1] = -feed - self.a2 * output;
-        self.gain * output
+        (self.gain * output) as f32
     }
 }
 
@@ -132,7 +143,7 @@ mod tests {
     fn low_register_ring_lasts_longer_and_responds_at_lower_frequencies() {
         let measure = |register: usize, hz: f32| {
             let rate = 48_000.0_f32;
-            let mut body = BodyResonance::new(rate);
+            let mut body = BodyResonance::new(rate, None);
             let mut response = [0.0; 4800];
             for (frame, sample) in response.iter_mut().enumerate() {
                 let mut input = [[0.0; 2]; 3];

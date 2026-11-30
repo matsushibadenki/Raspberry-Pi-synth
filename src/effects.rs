@@ -8,7 +8,10 @@ mod reverb;
 mod ring;
 mod tap_fade;
 pub use chorus::DimensionChorus;
-pub use rack::{EffectEdit, EffectEditError, EffectGraph, EffectRack, EffectStatus, GraphControls};
+pub use rack::{
+    EffectEdit, EffectEditError, EffectGraph, EffectRack, EffectStatus, GraphControls,
+    ImportOptions, ImportOutcome, ImportReport, MAX_EFFECT_IMPORT_BYTES,
+};
 pub use reverb::SkyReverb;
 
 use serde::{Deserialize, Serialize};

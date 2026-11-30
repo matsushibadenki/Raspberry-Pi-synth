@@ -331,3 +331,81 @@ curl -fsS -G 'http://127.0.0.1:8765/api/v1/effects/programs' \
 `page` starts at 1 and `page_size` accepts 1–128. Supplying either enables pagination, with defaults of 1 and 20 for omitted values. The response adds `pagination` with `page`, `page_size`, `total_items`, and `total_pages`. Counts are calculated after filtering. A page beyond the results returns `programs: []`. Omitting both parameters returns every match as before.
 
 `page` 从 1 开始，`page_size` 为 1–128。指定任一参数即启用分页，省略的值分别默认为 1 和 20。响应增加 `pagination`，包含 `page`、`page_size`、`total_items` 和 `total_pages`。计数以筛选结果为准。超出范围的页返回 `programs: []`。两项均省略时仍返回全部匹配项。
+
+#### プリセットの書き出し・読み込み / Export and import presets / 导出与导入预设
+
+```sh
+# Export all saved presets on group 0, channel 1.
+curl -fsS 'http://127.0.0.1:8765/api/v1/effects/programs/archive?group=0&channel=1' \
+  -o effects.json
+
+# Import into a configured destination route.
+curl -fsS --json @effects.json \
+  'http://127.0.0.1:8765/api/v1/effects/programs/archive?group=1&channel=2'
+```
+
+既存の SSH トンネルを使います。書き出し形式は `version: 1` と `programs` で、各項目に `bank_number`、`program_number`、`name`、`controls` が入ります。名前がない場合は `null` です。保存時に省略されたコントロールは、インポート先でそのルートの既定値を使います。
+
+Use the existing SSH tunnel. The version 1 archive contains a `programs` array with `bank_number`, `program_number`, `name`, and `controls` per entry. Unnamed presets use `null`. Controls omitted from a stored preset use the destination route’s defaults when recalled.
+
+沿用现有 SSH 隧道。第 1 版归档包含 `programs` 数组，每项包括 `bank_number`、`program_number`、`name` 和 `controls`。未命名的预设使用 `null`。已保存预设中省略的控制参数在调用时使用目标路由的默认值。
+
+インポート元ファイル内、または既存の保存先に同じバンク・プログラム番号がある場合は `409` を返し、全件の書き込みを中止します。成功応答の例は `200 {"imported":3}` です。一覧と呼び出し用登録は再起動せず更新されます。インポート本文の上限は64 KiB、ルートの保存上限は128件です。書き込み後に応答がタイムアウトすることがあるため、その場合は一覧で確認してください。
+
+Duplicate bank/program addresses within the archive or in the destination return `409` and leave the entire batch unwritten. A successful response is, for example, `200 {"imported":3}`. The catalog and live recall table update without a restart. The import body limit is 64 KiB and each route can hold 128 presets. If the response times out, check the catalog because the write may already have completed.
+
+归档内或目标路由中存在重复的库号和程序号时返回 `409`，整批不写入。成功响应示例为 `200 {"imported":3}`。列表与实时调用表无需重启即可更新。导入请求正文上限为 64 KiB，每个路由最多保存 128 个预设。响应超时时请查看列表，写入可能已经完成。
+
+#### インポートの事前確認 / Import preview / 导入预检
+
+```sh
+# Preview the import through the existing SSH tunnel.
+curl -fsS --json @effects.json \
+  'http://127.0.0.1:8765/api/v1/effects/programs/archive?group=1&channel=2&dry_run=true'
+
+# Import only addresses that are unique in the file and vacant on the route.
+curl -fsS --json @effects.json \
+  'http://127.0.0.1:8765/api/v1/effects/programs/archive?group=1&channel=2&skip_duplicates=true'
+```
+
+`dry_run=true` は `duplicates` に重複するバンク・番号を返します。`candidates` は重複を除いた件数で、`addable` はその全件が上限内なら同じ件数です。ルートの件数や JSON サイズの上限を超える場合、`limit_exceeded` は `true`、`addable` は0です。ドライランでは書き込みや演奏中の登録変更は発生しません。
+
+`dry_run=true` returns conflicting bank/program addresses in `duplicates`. `candidates` counts the entries left after excluding duplicates. `addable` gives that count when the entire remaining batch fits. If the route or JSON size limit would be exceeded, `limit_exceeded` is `true` and `addable` is zero. A preview leaves the file and live recall table unchanged.
+
+`dry_run=true` 在 `duplicates` 中返回冲突的库号与程序号。`candidates` 为排除重复项后的件数。仅在剩余批次全部符合限制时，`addable` 等于该件数。超出路由容量或 JSON 大小限制时，`limit_exceeded` 为 `true`，`addable` 为 0。预检不修改文件或实时调用表。
+
+既定のインポートは重複があれば `409` です。`skip_duplicates=true` の場合は保存先に存在する番号と、ファイル内で複数回現れる番号をすべて除外し、残りをまとめて取り込みます。残りが上限を超える場合も全件を中止します。実行時には、その時点の保存先に対して再検証します。
+
+A normal import returns `409` on duplicates. With `skip_duplicates=true`, the worker excludes occupied destination slots and every entry at an address repeated in the archive, then commits the rest as a batch. If the remaining batch exceeds a limit, the entire write is rejected. Import rechecks the destination when it runs.
+
+普通导入遇到重复项返回 `409`。指定 `skip_duplicates=true` 时，工作线程跳过目标中已占用的槽位，以及归档中同一地址的所有重复条目，然后整批导入其余条目。剩余批次超限时整批拒绝写入。实际导入时会重新验证目标状态。
+
+#### 重複番号の自動振り替え / Remap duplicate slots / 自动重分配重复槽位
+
+```sh
+curl -fsS --json @effects.json \
+  'http://127.0.0.1:8765/api/v1/effects/programs/archive?group=1&channel=2&dry_run=true&remap_duplicates=true'
+```
+
+`remap_duplicates=true` を指定すると、保存済み番号とファイル内でそのまま使える番号を先に確保し、重複分をファイル順で同じバンク内の最小の空き番号へ振り替えます。空いている番号がファイル内で複数回現れる場合、最初の項目が元の番号を使います。`remapped` の各項目には `entry_index`（0始まり）、`from`、`to` が入ります。ドライランで確認後、`dry_run=true` を外し、返された確認トークンを指定すると実行できます。空きがない項目は `unassigned` に入り、実行時は全件の取り込みを中止します。`skip_duplicates=true` との併用は `400` です。
+
+With `remap_duplicates=true`, the worker reserves existing slots and free addresses requested by the file first. It assigns conflicting entries, in file order, to the lowest free program in the same bank. If a free address repeats in the file, its first entry keeps the original address. Each `remapped` entry includes a zero-based `entry_index`, `from`, and `to`. After reviewing the preview, remove `dry_run=true` and supply its confirmation token to commit. Entries without a free slot appear in `unassigned`, and the entire import is rejected on commit. Combining this option with `skip_duplicates=true` returns `400`.
+
+指定 `remap_duplicates=true` 后，工作线程先保留已有槽位和归档中可直接使用的地址，再按文件顺序把冲突项分配到同一库中编号最小的空槽。文件中重复出现的空闲地址由第一项保留。`remapped` 的各项包含从零开始的 `entry_index`、`from` 和 `to`。预检后移除 `dry_run=true` 并提供返回的确认令牌即可提交。无可用槽位的条目列在 `unassigned` 中，提交时整批拒绝。与 `skip_duplicates=true` 同时启用会返回 `400`。
+
+#### 振り替え結果の確定 / Confirm an import plan / 确认导入方案
+
+```sh
+url='http://127.0.0.1:8765/api/v1/effects/programs/archive?group=1&channel=2&remap_duplicates=true'
+curl -fsS --json @effects.json "${url}&dry_run=true" -o preview.json
+jq '.remapped, .addable' preview.json
+# After reviewing the result:
+token=$(jq -er '.confirmation_token' preview.json)
+curl -fsS --json @effects.json "${url}&confirmation_token=${token}"
+```
+
+確認トークンは5分間有効で、実行要求で一度使えます。取り込み先ルート、保存先のグラフ全体、JSON 本文のバイト列、重複処理の指定がプレビュー時と一致する必要があります。自動振り替えの実行にはトークンが必須です。他の取り込みでもトークンを指定すれば同じ照合を行います。条件が変わった場合やトークンが失効した場合は `409 effect_import_reconfirm` を返します。保存先を外部編集した場合は、先にグラフを再読み込みしてください。
+
+Confirmation tokens expire after five minutes and are single-use. The destination route, entire destination graph, exact archive bytes, and duplicate policy must match the preview. A token is required to commit a remap and optional for other imports. A mismatch or expired token returns `409 effect_import_reconfirm`. Reload the graph first if the destination file was edited externally.
+
+确认令牌有效期为五分钟，仅可使用一次。目标路由、整个目标连接图、归档的精确字节及重复处理策略必须与预检时一致。提交自动重分配必须提供令牌，其他导入可选。条件不符或令牌过期时返回 `409 effect_import_reconfirm`。如果目标文件在外部被修改，请先重载连接图。

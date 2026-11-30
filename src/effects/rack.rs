@@ -1,6 +1,6 @@
 //! Validated, bounded stereo render plans for Synth v1 patch documents.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Read, Write};
 use std::path::Path;
 
@@ -113,7 +113,244 @@ impl GraphControls {
     }
 }
 
+pub const MAX_EFFECT_IMPORT_BYTES: usize = MAX_DOCUMENT_BYTES as usize;
+
+#[derive(Clone, Copy, Default)]
+pub struct ImportOptions {
+    pub dry_run: bool,
+    pub skip_duplicates: bool,
+    pub remap_duplicates: bool,
+}
+
+#[derive(Clone, Copy, Serialize)]
+pub struct ImportSlot {
+    bank_number: u16,
+    program_number: u8,
+}
+
+impl ImportSlot {
+    fn new((bank_number, program_number): (u16, u8)) -> Self {
+        Self {
+            bank_number,
+            program_number,
+        }
+    }
+
+    fn address(self) -> ProgramAddress {
+        ProgramAddress {
+            bank: self.bank_number,
+            program: self.program_number,
+        }
+    }
+}
+
+#[derive(Serialize)]
+pub struct ImportRemap {
+    entry_index: usize,
+    from: ImportSlot,
+    to: ImportSlot,
+}
+
+#[derive(Serialize)]
+pub struct UnassignedImport {
+    entry_index: usize,
+    from: ImportSlot,
+}
+
+#[derive(Serialize)]
+pub struct ImportReport {
+    pub duplicates: Vec<ImportSlot>,
+    pub remapped: Vec<ImportRemap>,
+    pub unassigned: Vec<UnassignedImport>,
+    pub candidates: usize,
+    pub addable: usize,
+    pub limit_exceeded: bool,
+}
+
+pub enum ImportOutcome {
+    Preview(ImportReport),
+    Conflict(ImportReport),
+    Limit(ImportReport),
+    Applied(Vec<u8>, Vec<(ProgramAddress, GraphControls)>, ImportReport),
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProgramArchive {
+    version: u32,
+    programs: Vec<ArchivedProgram>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ArchivedProgram {
+    bank_number: u16,
+    program_number: u8,
+    name: Option<String>,
+    controls: GraphControls,
+}
+
 impl EffectGraph {
+    pub fn export_programs(&self, address: RouteAddress) -> String {
+        let programs = self.effect_programs.get(&route_key(address));
+        let mut programs: Vec<_> = programs
+            .into_iter()
+            .flatten()
+            .map(|(key, controls)| {
+                let slot = parse_program(key).expect("validated effect program");
+                ArchivedProgram {
+                    bank_number: slot.bank,
+                    program_number: slot.program,
+                    name: self.program_name(address, slot).map(str::to_owned),
+                    controls: *controls,
+                }
+            })
+            .collect();
+        programs.sort_unstable_by_key(|program| (program.bank_number, program.program_number));
+        serde_json::to_string(&ProgramArchive {
+            version: 1,
+            programs,
+        })
+        .expect("validated program archive")
+    }
+
+    pub fn import_programs(
+        path: &Path,
+        address: RouteAddress,
+        archive: &[u8],
+        loaded: &[u8],
+        options: ImportOptions,
+    ) -> io::Result<ImportOutcome> {
+        if options.skip_duplicates && options.remap_duplicates {
+            return Err(invalid("choose one duplicate policy"));
+        }
+        if archive.len() > MAX_EFFECT_IMPORT_BYTES {
+            return Err(invalid("effect preset archive exceeds 64 KiB"));
+        }
+        let archive: ProgramArchive =
+            serde_json::from_slice(archive).map_err(|error| invalid(error.to_string()))?;
+        if archive.version != 1 || archive.programs.len() > MAX_PROGRAMS_PER_ROUTE {
+            return Err(invalid("invalid effect preset archive version or count"));
+        }
+        let mut json: serde_json::Value = serde_json::from_slice(loaded)?;
+        let route = route_key(address);
+        let slots = json
+            .as_object_mut()
+            .ok_or_else(|| invalid("expected a graph object"))?
+            .entry("effectPrograms")
+            .or_insert_with(|| serde_json::json!({}))
+            .as_object_mut()
+            .ok_or_else(|| invalid("expected effect programs"))?
+            .entry(route.clone())
+            .or_insert_with(|| serde_json::json!({}))
+            .as_object_mut()
+            .ok_or_else(|| invalid("expected effect program route"))?;
+        let mut occupied: BTreeSet<_> = slots
+            .keys()
+            .filter_map(|key| parse_program(key).map(|address| (address.bank, address.program)))
+            .collect();
+        let mut duplicates = BTreeSet::new();
+        let mut assignments = Vec::with_capacity(archive.programs.len());
+        for entry in &archive.programs {
+            if entry.bank_number >= 16_384
+                || entry.program_number >= 128
+                || !entry.controls.is_valid()
+                || entry
+                    .name
+                    .as_ref()
+                    .is_some_and(|name| !Self::valid_program_name(name))
+            {
+                return Err(invalid("invalid entry in effect preset archive"));
+            }
+            let key = (entry.bank_number, entry.program_number);
+            // Reserve every original free address before looking for remap targets.
+            if occupied.insert(key) {
+                assignments.push(Some(ImportSlot::new(key)));
+            } else {
+                duplicates.insert(key);
+                assignments.push(None);
+            }
+        }
+        let mut remapped = Vec::new();
+        let mut unassigned = Vec::new();
+        for (entry_index, (entry, assignment)) in
+            archive.programs.iter().zip(&mut assignments).enumerate()
+        {
+            let original = (entry.bank_number, entry.program_number);
+            if options.remap_duplicates {
+                if assignment.is_none() {
+                    let from = ImportSlot::new(original);
+                    if let Some(free) = (0..128)
+                        .map(|number| (entry.bank_number, number))
+                        .find(|slot| occupied.insert(*slot))
+                    {
+                        let to = ImportSlot::new(free);
+                        *assignment = Some(to);
+                        remapped.push(ImportRemap {
+                            entry_index,
+                            from,
+                            to,
+                        });
+                    } else {
+                        unassigned.push(UnassignedImport { entry_index, from });
+                    }
+                }
+            } else if duplicates.contains(&original) {
+                *assignment = None;
+            }
+        }
+        let candidates = assignments.iter().flatten().count();
+        let mut report = ImportReport {
+            duplicates: duplicates.into_iter().map(ImportSlot::new).collect(),
+            remapped,
+            unassigned,
+            candidates,
+            addable: candidates,
+            limit_exceeded: false,
+        };
+        let mut updates = Vec::with_capacity(candidates);
+        let mut encoded = None;
+        if !report.unassigned.is_empty() || slots.len() + candidates > MAX_PROGRAMS_PER_ROUTE {
+            report.limit_exceeded = true;
+        } else if candidates != 0 {
+            let mut names = Vec::new();
+            for (entry, assignment) in archive.programs.into_iter().zip(assignments) {
+                let Some(slot) = assignment.map(ImportSlot::address) else {
+                    continue;
+                };
+                let key = program_key(slot);
+                slots.insert(key.clone(), serde_json::to_value(entry.controls)?);
+                if let Some(name) = entry.name {
+                    names.push((key, name));
+                }
+                updates.push((slot, entry.controls));
+            }
+            for (key, name) in names {
+                set_program_name(&mut json, route.clone(), key, &name)?;
+            }
+            let bytes = encode_graph(&json)?;
+            report.limit_exceeded = bytes.len() as u64 > MAX_DOCUMENT_BYTES;
+            encoded = Some(bytes);
+        }
+        if report.limit_exceeded {
+            report.addable = 0;
+        }
+        if options.dry_run {
+            return Ok(ImportOutcome::Preview(report));
+        }
+        if !options.skip_duplicates && !options.remap_duplicates && !report.duplicates.is_empty() {
+            return Ok(ImportOutcome::Conflict(report));
+        }
+        if report.limit_exceeded {
+            return Ok(ImportOutcome::Limit(report));
+        }
+        let bytes = match encoded {
+            Some(bytes) => persist_graph(path, loaded, bytes)?,
+            None => loaded.to_vec(),
+        };
+        Ok(ImportOutcome::Applied(bytes, updates, report))
+    }
+
     /// Update display metadata without changing the stored control values.
     pub fn rename_program(
         path: &Path,
@@ -290,12 +527,20 @@ fn remove_program_name(json: &mut serde_json::Value, route: &str, slot: &str) {
     }
 }
 
-fn write_graph(path: &Path, loaded: &[u8], json: &serde_json::Value) -> io::Result<Vec<u8>> {
+fn encode_graph(json: &serde_json::Value) -> io::Result<Vec<u8>> {
     let mut encoded = serde_json::to_vec_pretty(json)?;
     if encoded.len() as u64 >= MAX_DOCUMENT_BYTES {
         encoded = serde_json::to_vec(json)?;
     }
     encoded.push(b'\n');
+    Ok(encoded)
+}
+
+fn write_graph(path: &Path, loaded: &[u8], json: &serde_json::Value) -> io::Result<Vec<u8>> {
+    persist_graph(path, loaded, encode_graph(json)?)
+}
+
+fn persist_graph(path: &Path, loaded: &[u8], encoded: Vec<u8>) -> io::Result<Vec<u8>> {
     if encoded.len() as u64 > MAX_DOCUMENT_BYTES {
         return Err(invalid("effect graph exceeds 64 KiB"));
     }
@@ -306,10 +551,22 @@ fn write_graph(path: &Path, loaded: &[u8], json: &serde_json::Value) -> io::Resu
     let mut temporary = tempfile::NamedTempFile::new_in(directory)?;
     temporary.write_all(&encoded)?;
     temporary.as_file().sync_all()?;
-    if EffectGraph::read(path)? != loaded {
-        return Err(io::Error::other(
-            "effect graph changed on disk; reload it before writing",
-        ));
+    match EffectGraph::read(path) {
+        Ok(disk) if disk == loaded => {}
+        Err(error)
+            if !matches!(
+                error.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::InvalidData
+            ) =>
+        {
+            return Err(error);
+        }
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "effect graph changed on disk; reload it before writing",
+            ));
+        }
     }
     temporary.persist(path)?;
     Ok(encoded)

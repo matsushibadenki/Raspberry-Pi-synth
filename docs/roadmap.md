@@ -45,6 +45,22 @@
 | 🟢 [Done] | 33. エフェクトプリセット名 | API で保存済みスロットを命名し、一覧と適用中の表示へ反映する。 |
 | 🟢 [Done] | 34. エフェクトプリセット検索 | モニター API でルート内の保存済みプリセットを名前・バンク・番号で絞り込む。 |
 | 🟢 [Done] | 35. エフェクトプリセット一覧の並べ替えとページ分割 | ルート内の検索結果を指定の順序とページサイズで返す。 |
+| 🟢 [Done] | 36. エフェクトプリセットの書き出し・読み込み | ルート別に名前付き JSON を入出力し、重複を検証してから別スレッドで保存する。 |
+| 🟢 [Done] | 37. エフェクトインポートの事前確認 | ドライランで重複と追加可能件数を返し、明示された場合に限り重複を除いて取り込む。 |
+| 🟢 [Done] | 38. インポート時の番号振り替え | 明示指定で重複を同一バンクの空き番号へ振り替え、ドライランで対応を返す。 |
+| 🟢 [Done] | 39. インポート計画の確定 | ドライランの確認トークンで同じ振り替え先を確定し、条件が変わった場合は再確認を求める。 |
+| 🟢 [Done] | 40. オーケストラ物理モデルの基盤 | 木管・金管のウェーブガイドと打楽器のモード共鳴を既存の MIDI／ALSA 経路へ追加する。 |
+| 🟢 [Done] | 41. 独奏弦の物理モデル | ヴァイオリン、ヴィオラ、チェロ、コントラバスに音域と胴共鳴を割り当て、レガートとピチカートを MIDI で演奏する。 [操作方法](instruments.md) |
+| 🟢 [Done] | 42. 木管の音域と奏法 | フルート、クラリネット、オーボエ、ファゴットに音域・運指別の音響設定と息、タンギング、レガートを追加する。 [操作方法](instruments.md) |
+| 🟢 [Done] | 43. 金管の管長と奏法 | トランペット、ホルン、トロンボーン、チューバに音域、可変管長、唇の共鳴、息、タンギング、レガートを追加する。 [操作方法](instruments.md) |
+| ⭕️ [Pending] | 金管の実機検証 | Pi 5 の384 kHzで CPU 負荷、xrun、発音遅延を測定し、録音と比較する。 |
+| 🟢 [Done] | 44. 打楽器の共鳴と奏法 | ティンパニ、スネアドラム、バスドラム、シンバルに打点・打撃強度に応じた共鳴、ロール、ミュートを追加する。 [操作方法](instruments.md) |
+| ⭕️ [Pending] | 打楽器の実機検証 | Pi 5 の384 kHzでロール中の CPU 負荷、xrun、発音遅延を測定し、録音と比較する。 |
+| 🟠 [Next] | 楽器別の校正と奏法 | 弦の共鳴と奏法を実録で校正し、木管の運指と音色を校正し、金管の音色を校正し、打楽器の共鳴と減衰を録音と比較して校正する。 |
+| ⭕️ [Pending] | オーケストラ音源の実機検証 | Pi 5 の48／384 kHzで音程・音色・同時発音・xrun・MIDI遅延を測定する。 |
+| 🟢 [Done] | 45. サンプラーの再生・録音・編集 | 起動時の WAV 読み込み、キーとベロシティ割り当て、ループ、8音再生、ALSA 録音とカット編集を Rust ライブラリに追加する。 [操作方法](sampler.md) |
+| ⭕️ [Pending] | サンプラーの実機検証 | Pi 5 の384 kHzで同時発音、ループ、CPU負荷、xrun、録音入出力を確認する。 |
+| 🔴 [Later] | リズムマシンライブラリ | パターン、ステップ、テンポ、スウィングを扱い、既存の MIDI ルートとサンプル位置に合わせて発音できる Rust ライブラリを実装する。 |
 | ⭕️ [Pending] | グラフの実機検証 | Pi 5 で重ね録りと並列エフェクトを動かし、48／384 kHz の CPU 負荷・xrun・MIDI 遅延を測定する。 |
 | ⭕️ [Pending] | 実機での動作と性能 | 48 kHz を基準に、384 kHz 対応 USB DAC の `hw:` 出力で実効レート・形式を確認する。各レートで8音＋連続 CC＋監視を30分間動かし、xrun 0 件と発音遅延 p95 ≤ 20 ms を目標にする。384 kHz の初期周期は1024フレーム。必要に応じて2048で再測定する。USB の再接続、SSH のアクセス制限、温度、CPU 負荷も確認する。 |
 | 🔴 [Later] | MIDI 2.0 | MIDI 2.0 の機器間の相互運用性を拡張する。 [MIDI Association UMP](https://midi.org/universal-midi-packet-ump-and-midi-2-0-protocol-specification) |
@@ -102,6 +118,22 @@
 | 🟢 [Done] | 33. Effect preset names | Name saved slots through the API and show names in the catalog and active preset display. |
 | 🟢 [Done] | 34. Effect preset search | Filter a route’s saved presets by name, bank, and program number through the monitor API. |
 | 🟢 [Done] | 35. Effect preset sorting and pagination | Return a route’s filtered catalog in the requested order and page size. |
+| 🟢 [Done] | 36. Effect preset export and import | Exchange named route archives and reject duplicates before worker-side writes. |
+| 🟢 [Done] | 37. Effect import preview | Report duplicate slots and addable counts, with an explicit option to skip duplicates. |
+| 🟢 [Done] | 38. Import slot remapping | Opt in to remap duplicate programs within each bank and preview the mapping. |
+| 🟢 [Done] | 39. Import plan confirmation | Confirm the previewed remap with a token and request a new preview if the inputs change. |
+| 🟢 [Done] | 40. Orchestral physical modeling foundation | Add woodwind and brass waveguides and modal percussion to the MIDI/ALSA path. |
+| 🟢 [Done] | 41. Solo string models | Give violin, viola, cello, and double bass distinct ranges and body modes, with MIDI legato and pizzicato. [Usage](instruments.md) |
+| 🟢 [Done] | 42. Woodwind ranges and articulation | Add modeled ranges and fingering, breath, tonguing, and legato for flute, clarinet, oboe, and bassoon. [Usage](instruments.md) |
+| 🟢 [Done] | 43. Brass tube length and articulation | Add modeled ranges, variable tube length, lip resonance, breath, tonguing, and legato for trumpet, horn, trombone, and tuba. [Usage](instruments.md) |
+| ⭕️ [Pending] | Brass validation on hardware | Measure CPU load, xruns, and note latency at 384 kHz on Pi 5 and compare with recordings. |
+| 🟢 [Done] | 44. Percussion resonance and articulation | Add strike-dependent resonance, rolls, and muting for timpani, snare drum, bass drum, and cymbal. [Usage](instruments.md) |
+| ⭕️ [Pending] | Percussion validation on hardware | Measure CPU load, xruns, and note latency during rolls at 384 kHz on Pi 5 and compare with recordings. |
+| 🟠 [Next] | Instrument calibration and articulation | Calibrate solo-string resonances and articulations against recordings. Calibrate woodwind fingering and timbre, calibrate brass timbre, and calibrate percussion resonances and decays against recordings. |
+| ⭕️ [Pending] | Orchestral instruments on Pi 5 | Measure tuning, timbre, polyphony, xruns, and MIDI latency at 48 and 384 kHz. |
+| 🟢 [Done] | 45. Sampler playback, recording, and editing | Add startup WAV loading, key and velocity mapping, loops, eight-voice playback, ALSA capture, and clip editing. [Usage](sampler.md) |
+| ⭕️ [Pending] | Sampler validation on hardware | Check polyphony, loops, CPU load, xruns, and capture I/O on Pi 5 at 384 kHz. |
+| 🔴 [Later] | Drum machine library | Build a Rust library for patterns, steps, tempo, and swing, with sample-positioned triggers on existing MIDI routes. |
 | ⭕️ [Pending] | Graph validation on Pi 5 | Measure CPU load, xruns, and MIDI latency at 48 and 384 kHz with overdubbing and parallel effects. |
 | ⭕️ [Pending] | Hardware and performance | Use 48 kHz as a baseline and verify the applied rate and format via `hw:` on a 384 kHz USB DAC. Test both rates for 30 minutes with eight voices, continuous CC, and monitoring. Target zero xruns and p95 note latency ≤ 20 ms. Start at 1024 frames at 384 kHz and retest at 2048 if needed. Verify USB reconnection and SSH access restrictions, and record CPU load and temperature. |
 | 🔴 [Later] | MIDI 2.0 | Extend MIDI 2.0 interoperability across devices. [MIDI Association UMP](https://midi.org/universal-midi-packet-ump-and-midi-2-0-protocol-specification) |
@@ -159,6 +191,22 @@
 | 🟢 [Done] | 33. 效果预设名称 | 通过 API 为已保存槽位命名，并更新列表和当前预设显示。 |
 | 🟢 [Done] | 34. 效果预设搜索 | 通过监控 API 按名称、库号与程序号筛选路由的已保存预设。 |
 | 🟢 [Done] | 35. 效果预设排序与分页 | 按指定顺序和页大小返回路由筛选后的预设列表。 |
+| 🟢 [Done] | 36. 效果预设导出与导入 | 按路由交换带名称的归档，并在工作线程写入前验证重复项。 |
+| 🟢 [Done] | 37. 效果导入预检 | 返回重复槽位和可添加件数，仅在显式指定时跳过重复项。 |
+| 🟢 [Done] | 38. 导入槽位重分配 | 显式启用后重分配同库中的重复程序，并预览对应关系。 |
+| 🟢 [Done] | 39. 导入方案确认 | 使用预检令牌确认重分配；条件变化时要求重新预检。 |
+| 🟢 [Done] | 40. 管弦乐物理建模基础 | 将木管、铜管波导和打击乐模态共鸣接入 MIDI／ALSA。 |
+| 🟢 [Done] | 41. 独奏弦乐模型 | 为小提琴、中提琴、大提琴和低音提琴设置独立音域与琴体共鸣，并通过 MIDI 演奏连奏及拨弦。 [使用说明](instruments.md) |
+| 🟢 [Done] | 42. 木管音域与奏法 | 为长笛、单簧管、双簧管及巴松管加入音域、指法、气息、吐音和连奏。 [使用说明](instruments.md) |
+| 🟢 [Done] | 43. 铜管管长与奏法 | 为小号、圆号、长号、大号加入音域、可变管长、唇振共鸣、气息、吐音与连奏。 [使用说明](instruments.md) |
+| ⭕️ [Pending] | 铜管实机验证 | 在 Pi 5 上以 384 kHz 测量 CPU 负载、xrun 和起音延迟，并与实录对比。 |
+| 🟢 [Done] | 44. 打击乐共鸣与奏法 | 为定音鼓、小军鼓、大鼓及镲片加入随击打位置和力度变化的共鸣、滚奏与制音。 [使用说明](instruments.md) |
+| ⭕️ [Pending] | 打击乐实机验证 | 在 Pi 5 上以 384 kHz 测量滚奏时的 CPU 负载、xrun 和起音延迟，并与实录对比。 |
+| 🟠 [Next] | 乐器校准与奏法 | 参考实录校准独奏弦乐的共鸣与奏法，并校准木管指法与音色、校准铜管音色并参考实录校准打击乐共鸣与衰减。 |
+| ⭕️ [Pending] | 在 Pi 5 上验证管弦乐音源 | 在 48 与 384 kHz 测量音准、音色、复音数、xrun 和 MIDI 延迟。 |
+| 🟢 [Done] | 45. 采样器播放、录音与编辑 | 加入 WAV 预载、键位与力度映射、循环、八复音、ALSA 录音与剪切编辑。 [使用说明](sampler.md) |
+| ⭕️ [Pending] | 采样器实机验证 | 在 Pi 5 上以 384 kHz 验证复音、循环、CPU 负载、xrun 和录音输入输出。 |
+| 🔴 [Later] | 鼓机库 | 实现 Rust 库，支持节奏型、步进、速度与摇摆，并沿用现有 MIDI 路由按采样位置触发。 |
 | ⭕️ [Pending] | 在 Pi 5 上验证连接图 | 在叠录和并行效果下测量 48 与 384 kHz 的 CPU 负荷、xrun 和 MIDI 延迟。 |
 | ⭕️ [Pending] | 实机与性能 | 以 48 kHz 为基准，在支持 384 kHz 的 USB DAC 上通过 `hw:` 确认实际采样率和格式。两个采样率下均以 8 音、连续 CC 和监控运行 30 分钟，目标为零次 xrun、起音延迟 p95 ≤ 20 ms。384 kHz 从 1024 帧开始，必要时用 2048 帧复测。验证 USB 重连及 SSH 访问限制，并记录 CPU 负载和温度。 |
 | 🔴 [Later] | MIDI 2.0 | 扩展 MIDI 2.0 设备间的互操作性。 [MIDI Association UMP](https://midi.org/universal-midi-packet-ump-and-midi-2-0-protocol-specification) |

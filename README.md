@@ -41,7 +41,7 @@ USB MIDI → ALSA Sequencer or UMP → Bounded event queue → Rust engine and e
 
 ## Instruments and effects
 
-Select piano, spectral synthesis, bowed strings, or analog synth with `--instrument`. Use `--effects-graph` to load a Synth patch graph and reconfigure it during playback. [Instrument options and MIDI CC](docs/instruments.md) · [Effects graphs and live reload](docs/effects-graph.md)
+Select piano, spectral synthesis, bowed strings, analog synth, winds, or orchestral percussion with `--instrument`. Use `--effects-graph` to load a Synth patch graph and reconfigure it during playback. [Instrument options and MIDI CC](docs/instruments.md) · [Effects graphs and live reload](docs/effects-graph.md)
 
 ## Raspberry Pi validation
 

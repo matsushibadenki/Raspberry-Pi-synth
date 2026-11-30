@@ -1,14 +1,16 @@
 //! Prepare, save, and retire effect graphs off the playback thread.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use raspberry_pi_synth::effects::{EffectGraph, EffectRack, GraphControls};
+use raspberry_pi_synth::effects::{
+    EffectGraph, EffectRack, GraphControls, ImportOptions, ImportOutcome, ImportReport,
+};
 use raspberry_pi_synth::{preset::ProgramAddress, ump::RouteAddress};
 use rtrb::{Consumer, Producer, RingBuffer};
 use signal_hook::SigId;
@@ -61,13 +63,14 @@ pub enum GraphWriteOutcome {
 #[derive(Clone)]
 pub struct ProgramCatalog {
     rows: Arc<Mutex<Vec<Option<Arc<CatalogRoute>>>>>,
-    names: mpsc::SyncSender<RenameRequest>,
+    requests: mpsc::SyncSender<CatalogRequest>,
 }
 
 pub struct CatalogRoute {
     body: Arc<str>,
     names: BTreeMap<(u16, u8), Arc<str>>,
     entries: Vec<CatalogProgram>,
+    pub archive: String,
 }
 
 struct CatalogProgram {
@@ -221,6 +224,76 @@ fn catalog_json(
     .expect("catalog contains JSON values")
 }
 
+pub enum CatalogRequest {
+    Rename(RenameRequest),
+    Import(ImportRequest),
+}
+
+pub struct ImportRequest {
+    route: RouteAddress,
+    archive: Vec<u8>,
+    options: ImportOptions,
+    confirmation_token: Option<u128>,
+    reply: mpsc::SyncSender<ImportResult>,
+}
+
+pub enum ImportResult {
+    Imported(usize, ImportReport),
+    Preview(ImportReport, u128),
+    ConfirmationRequired,
+    Reconfirm,
+    Conflict(ImportReport),
+    Limit(ImportReport),
+    Invalid,
+    Failed,
+    RouteMissing,
+    Busy,
+}
+
+const IMPORT_TOKEN_TTL: Duration = Duration::from_secs(300);
+const MAX_IMPORT_TOKENS: usize = 16;
+
+struct ImportConfirmation {
+    token: u128,
+    expires: Instant,
+    route: RouteAddress,
+    archive: Vec<u8>,
+    destination: Vec<u8>,
+    skip_duplicates: bool,
+    remap_duplicates: bool,
+}
+
+impl ImportConfirmation {
+    fn issue(request: &ImportRequest, loaded: &[u8]) -> io::Result<Self> {
+        let mut random = [0u8; 16];
+        getrandom::fill(&mut random).map_err(io::Error::other)?;
+        Ok(Self {
+            token: u128::from_ne_bytes(random),
+            expires: Instant::now() + IMPORT_TOKEN_TTL,
+            route: request.route,
+            archive: request.archive.clone(),
+            destination: loaded.to_vec(),
+            skip_duplicates: request.options.skip_duplicates,
+            remap_duplicates: request.options.remap_duplicates,
+        })
+    }
+
+    fn matches(&self, request: &ImportRequest, loaded: &[u8]) -> bool {
+        self.route == request.route
+            && self.archive == request.archive
+            && self.destination == loaded
+            && self.skip_duplicates == request.options.skip_duplicates
+            && self.remap_duplicates == request.options.remap_duplicates
+    }
+}
+
+struct PendingImport {
+    updates: std::vec::IntoIter<GraphSave>,
+    reply: mpsc::SyncSender<ImportResult>,
+    count: usize,
+    report: ImportReport,
+}
+
 pub struct RenameRequest {
     route: RouteAddress,
     program: ProgramAddress,
@@ -236,12 +309,12 @@ pub enum RenameResult {
 }
 
 impl ProgramCatalog {
-    pub fn channel() -> (Self, mpsc::Receiver<RenameRequest>) {
-        let (names, requests) = mpsc::sync_channel(1);
+    pub fn channel() -> (Self, mpsc::Receiver<CatalogRequest>) {
+        let (sender, requests) = mpsc::sync_channel(1);
         (
             Self {
                 rows: Arc::new(Mutex::new(Vec::new())),
-                names,
+                requests: sender,
             },
             requests,
         )
@@ -270,13 +343,34 @@ impl ProgramCatalog {
         timeout: Duration,
     ) -> Option<RenameResult> {
         let (reply, result) = mpsc::sync_channel(1);
-        self.names
-            .try_send(RenameRequest {
+        self.requests
+            .try_send(CatalogRequest::Rename(RenameRequest {
                 route,
                 program,
                 name,
                 reply,
-            })
+            }))
+            .ok()?;
+        result.recv_timeout(timeout).ok()
+    }
+
+    pub fn import(
+        &self,
+        route: RouteAddress,
+        archive: Vec<u8>,
+        options: ImportOptions,
+        confirmation_token: Option<u128>,
+        timeout: Duration,
+    ) -> Option<ImportResult> {
+        let (reply, result) = mpsc::sync_channel(1);
+        self.requests
+            .try_send(CatalogRequest::Import(ImportRequest {
+                route,
+                archive,
+                options,
+                confirmation_token,
+                reply,
+            }))
             .ok()?;
         result.recv_timeout(timeout).ok()
     }
@@ -312,6 +406,7 @@ impl ProgramCatalog {
                 body: Arc::from(body),
                 names,
                 entries,
+                archive: graph.export_programs(route),
             }));
         }
         *self.rows.lock().unwrap() = rows;
@@ -331,12 +426,12 @@ impl GraphLoader {
         path: &Path,
         rate: u32,
         routes: &[RouteAddress],
-        catalog: Option<(ProgramCatalog, mpsc::Receiver<RenameRequest>)>,
+        catalog: Option<(ProgramCatalog, mpsc::Receiver<CatalogRequest>)>,
     ) -> io::Result<(Self, Generation)> {
         let (updates, receive) = RingBuffer::new(1);
         let (retired, reclaim) = RingBuffer::new(1);
         let (saves, requests) = RingBuffer::new(routes.len().max(1));
-        let (saved_programs, acknowledged) = RingBuffer::new(routes.len().max(1));
+        let (saved_programs, acknowledged) = RingBuffer::new(routes.len().max(128));
         let requested = Arc::new(AtomicBool::new(false));
         let signal = signal_hook::flag::register(libc::SIGUSR2, Arc::clone(&requested))?;
         let loader = Self {
@@ -416,18 +511,48 @@ struct Worker {
     retired: Consumer<Generation>,
     saves: Consumer<GraphSave>,
     saved_programs: Producer<GraphSaveResult>,
-    catalog: Option<(ProgramCatalog, mpsc::Receiver<RenameRequest>)>,
+    catalog: Option<(ProgramCatalog, mpsc::Receiver<CatalogRequest>)>,
 }
 
 impl Worker {
     fn run(&mut self, mut loaded: Vec<u8>) {
         let mut revision = 0u64;
         let mut pending = false;
+        let mut importing: Option<PendingImport> = None;
+        let mut confirmations: VecDeque<ImportConfirmation> =
+            VecDeque::with_capacity(MAX_IMPORT_TOKENS);
         while !self.updates.is_abandoned() || !self.saves.is_empty() {
             if let Ok(previous) = self.retired.pop() {
                 drop(previous);
                 pending = false;
                 eprintln!("Reloaded effect graph from {}", self.path.display());
+            }
+            if self.saved_programs.is_abandoned() {
+                if let Some(batch) = importing.take() {
+                    let _ = batch.reply.send(ImportResult::Busy);
+                }
+            }
+            if let Some(batch) = &mut importing {
+                while !self.saved_programs.is_full() {
+                    let Some(save) = batch.updates.next() else {
+                        break;
+                    };
+                    let _ = self.saved_programs.push(GraphSaveResult {
+                        save,
+                        outcome: GraphWriteOutcome::Written,
+                    });
+                }
+                if batch.updates.len() == 0
+                    && self.saved_programs.slots() == self.saved_programs.buffer().capacity()
+                {
+                    let batch = importing.take().expect("completed import");
+                    let _ = batch
+                        .reply
+                        .send(ImportResult::Imported(batch.count, batch.report));
+                } else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                }
             }
             for _ in 0..self.routes.len() {
                 if self.saved_programs.is_full() && !self.saved_programs.is_abandoned() {
@@ -517,43 +642,167 @@ impl Worker {
                 }
             }
             if let Some((catalog, requests)) = &self.catalog {
-                if let Ok(request) = requests.try_recv() {
-                    let result = if !self.routes.contains(&request.route) {
-                        RenameResult::RouteMissing
-                    } else {
-                        match EffectGraph::rename_program(
-                            &self.path,
-                            request.route,
-                            request.program,
-                            &request.name,
-                            &loaded,
-                        ) {
-                            Ok(Some(bytes)) => {
-                                loaded = bytes;
-                                match EffectGraph::decode(&loaded) {
-                                    Ok(graph) => {
-                                        catalog.refresh(&graph, self.rate, &self.routes);
-                                        RenameResult::Renamed
-                                    }
-                                    Err(error) => {
-                                        eprintln!(
-                                            "Could not refresh effect program names: {error}"
-                                        );
-                                        RenameResult::Failed
+                match requests.try_recv() {
+                    Ok(CatalogRequest::Rename(request)) => {
+                        let result = if !self.routes.contains(&request.route) {
+                            RenameResult::RouteMissing
+                        } else {
+                            match EffectGraph::rename_program(
+                                &self.path,
+                                request.route,
+                                request.program,
+                                &request.name,
+                                &loaded,
+                            ) {
+                                Ok(Some(bytes)) => {
+                                    loaded = bytes;
+                                    match EffectGraph::decode(&loaded) {
+                                        Ok(graph) => {
+                                            catalog.refresh(&graph, self.rate, &self.routes);
+                                            RenameResult::Renamed
+                                        }
+                                        Err(error) => {
+                                            eprintln!(
+                                                "Could not refresh effect program names: {error}"
+                                            );
+                                            RenameResult::Failed
+                                        }
                                     }
                                 }
+                                Ok(None) => RenameResult::ProgramMissing,
+                                Err(error) => {
+                                    eprintln!(
+                                        "Could not rename effect program in {}: {error}",
+                                        self.path.display()
+                                    );
+                                    RenameResult::Failed
+                                }
                             }
-                            Ok(None) => RenameResult::ProgramMissing,
-                            Err(error) => {
-                                eprintln!(
-                                    "Could not rename effect program in {}: {error}",
-                                    self.path.display()
-                                );
-                                RenameResult::Failed
+                        };
+                        let _ = request.reply.send(result);
+                    }
+                    Ok(CatalogRequest::Import(request)) => {
+                        if !request.options.dry_run
+                            && (pending || self.saved_programs.is_abandoned())
+                        {
+                            let _ = request.reply.send(ImportResult::Busy);
+                        } else if !self.routes.contains(&request.route) {
+                            let _ = request.reply.send(ImportResult::RouteMissing);
+                        } else {
+                            let now = Instant::now();
+                            confirmations.retain(|confirmation| confirmation.expires > now);
+                            if !request.options.dry_run {
+                                if let Some(token) = request.confirmation_token {
+                                    let Some(index) = confirmations
+                                        .iter()
+                                        .position(|confirmation| confirmation.token == token)
+                                    else {
+                                        let _ = request.reply.send(ImportResult::Reconfirm);
+                                        continue;
+                                    };
+                                    let confirmation =
+                                        confirmations.remove(index).expect("matching confirmation");
+                                    if !confirmation.matches(&request, &loaded) {
+                                        let _ = request.reply.send(ImportResult::Reconfirm);
+                                        continue;
+                                    }
+                                } else if request.options.remap_duplicates {
+                                    let _ = request.reply.send(ImportResult::ConfirmationRequired);
+                                    continue;
+                                }
+                            }
+                            if (request.options.dry_run || request.confirmation_token.is_some())
+                                && !EffectGraph::read(&self.path).is_ok_and(|disk| disk == loaded)
+                            {
+                                let _ = request.reply.send(ImportResult::Reconfirm);
+                                continue;
+                            }
+                            match EffectGraph::import_programs(
+                                &self.path,
+                                request.route,
+                                &request.archive,
+                                &loaded,
+                                request.options,
+                            ) {
+                                Ok(ImportOutcome::Preview(report)) => {
+                                    match ImportConfirmation::issue(&request, &loaded) {
+                                        Ok(confirmation) => {
+                                            let token = confirmation.token;
+                                            if confirmations.len() == MAX_IMPORT_TOKENS {
+                                                confirmations.pop_front();
+                                            }
+                                            confirmations.push_back(confirmation);
+                                            let _ = request
+                                                .reply
+                                                .send(ImportResult::Preview(report, token));
+                                        }
+                                        Err(error) => {
+                                            eprintln!(
+                                                "Could not issue effect import confirmation: {error}"
+                                            );
+                                            let _ = request.reply.send(ImportResult::Failed);
+                                        }
+                                    }
+                                }
+                                Ok(ImportOutcome::Conflict(report)) => {
+                                    let _ = request.reply.send(ImportResult::Conflict(report));
+                                }
+                                Ok(ImportOutcome::Limit(report)) => {
+                                    let _ = request.reply.send(ImportResult::Limit(report));
+                                }
+                                Ok(ImportOutcome::Applied(bytes, updates, report)) => {
+                                    loaded = bytes;
+                                    if let Ok(graph) = EffectGraph::decode(&loaded) {
+                                        catalog.refresh(&graph, self.rate, &self.routes);
+                                    }
+                                    let count = updates.len();
+                                    if count == 0 {
+                                        let _ =
+                                            request.reply.send(ImportResult::Imported(0, report));
+                                        continue;
+                                    }
+                                    let updates: Vec<_> = updates
+                                        .into_iter()
+                                        .map(|(program, controls)| GraphSave {
+                                            revision,
+                                            address: request.route,
+                                            operation: GraphMutation::Save {
+                                                controls,
+                                                program: Some(program),
+                                            },
+                                            command_id: None,
+                                        })
+                                        .collect();
+                                    importing = Some(PendingImport {
+                                        updates: updates.into_iter(),
+                                        reply: request.reply,
+                                        count,
+                                        report,
+                                    });
+                                    continue;
+                                }
+                                Err(error) => {
+                                    let outcome = match error.kind() {
+                                        io::ErrorKind::InvalidData => ImportResult::Invalid,
+                                        io::ErrorKind::WouldBlock
+                                            if request.confirmation_token.is_some() =>
+                                        {
+                                            ImportResult::Reconfirm
+                                        }
+                                        _ => {
+                                            eprintln!(
+                                                "Could not import effect programs into {}: {error}",
+                                                self.path.display()
+                                            );
+                                            ImportResult::Failed
+                                        }
+                                    };
+                                    let _ = request.reply.send(outcome);
+                                }
                             }
                         }
-                    };
-                    let _ = request.reply.send(result);
+                    }
+                    Err(_) => {}
                 }
             }
             if !pending
