@@ -1,0 +1,642 @@
+use std::f32::consts::{PI, TAU};
+
+pub const VOICE_COUNT: usize = 8;
+const TABLE_SIZE: usize = 2048;
+const SAW_TABLES: usize = 10;
+const LIMIT: f32 = 0.95;
+const KNEE: f32 = 0.8;
+const HEADROOM: f32 = 0.25;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Waveform {
+    Sine,
+    Saw,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Parameters {
+    pub waveform: Waveform,
+    pub cutoff_hz: f32,
+    pub attack_ms: f32,
+    pub decay_ms: f32,
+    pub sustain: f32,
+    pub release_ms: f32,
+    pub gain_db: f32,
+}
+
+impl Default for Parameters {
+    fn default() -> Self {
+        Self {
+            waveform: Waveform::Sine,
+            cutoff_hz: 18_000.0,
+            attack_ms: 5.0,
+            decay_ms: 100.0,
+            sustain: 0.8,
+            release_ms: 5.0,
+            gain_db: 0.0,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Ramp {
+    value: f32,
+    target: f32,
+    step: f32,
+    remaining: u32,
+}
+
+impl Ramp {
+    fn new(value: f32) -> Self {
+        Self {
+            value,
+            target: value,
+            step: 0.0,
+            remaining: 0,
+        }
+    }
+
+    fn set(&mut self, target: f32, frames: u32) {
+        if self.target != target {
+            self.target = target;
+            self.step = (target - self.value) / frames as f32;
+            self.remaining = frames;
+        }
+    }
+
+    fn tick(&mut self) -> f32 {
+        if self.remaining > 0 {
+            self.remaining -= 1;
+            self.value = if self.remaining == 0 {
+                self.target
+            } else {
+                self.value + self.step
+            };
+        }
+        self.value
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct NoteOrder {
+    on: u64,
+    off: u64,
+}
+
+#[derive(Clone, Copy)]
+enum Envelope {
+    Attack {
+        frame: u32,
+        total: u32,
+    },
+    Decay {
+        frame: u32,
+        total: u32,
+    },
+    Sustain,
+    Release {
+        frame: u32,
+        total: u32,
+        start: f32,
+        order: u64,
+    },
+}
+
+struct Voice {
+    note: u8,
+    note_id: u64,
+    started: u64,
+    phase: f32,
+    step: f32,
+    saw_table: usize,
+    velocity: f32,
+    envelope: Envelope,
+    level: f32,
+    filtered: f32,
+    last: f32,
+}
+
+impl Voice {
+    fn next_level(&mut self, sustain: f32, decay_frames: u32) -> bool {
+        match &mut self.envelope {
+            Envelope::Attack { frame, total } => {
+                *frame += 1;
+                self.level = *frame as f32 / *total as f32;
+                if frame == total {
+                    self.envelope = Envelope::Decay {
+                        frame: 0,
+                        total: decay_frames,
+                    };
+                }
+            }
+            Envelope::Decay { frame, total } => {
+                *frame += 1;
+                self.level = 1.0 + (sustain - 1.0) * (*frame as f32 / *total as f32);
+                if frame == total {
+                    self.envelope = Envelope::Sustain;
+                }
+            }
+            Envelope::Sustain => self.level = sustain,
+            Envelope::Release {
+                frame,
+                total,
+                start,
+                ..
+            } => {
+                *frame += 1;
+                if frame == total {
+                    return false;
+                }
+                self.level = *start * (1.0 - *frame as f32 / *total as f32);
+            }
+        }
+        true
+    }
+
+    fn release(&mut self, total: u32, order: u64) {
+        self.envelope = Envelope::Release {
+            frame: 0,
+            total,
+            start: self.level,
+            order,
+        };
+    }
+}
+
+struct VoiceSlot {
+    voice: Option<Voice>,
+    // A short continuation of the last sample removes the step when stealing.
+    tail: Ramp,
+}
+
+fn make_saw_tables() -> Vec<f32> {
+    let mut tables = vec![0.0; SAW_TABLES * TABLE_SIZE];
+    for harmonic in 1_usize..=1 << (SAW_TABLES - 1) {
+        let first_table = harmonic.next_power_of_two().trailing_zeros() as usize;
+        let scale = 2.0 / (PI * harmonic as f32);
+        for frame in 0..TABLE_SIZE {
+            let sample = scale * (TAU * (harmonic * frame) as f32 / TABLE_SIZE as f32).sin();
+            for table in first_table..SAW_TABLES {
+                tables[table * TABLE_SIZE + frame] += sample;
+            }
+        }
+    }
+    tables
+}
+
+fn lookup(table: &[f32], phase: f32) -> f32 {
+    let position = phase * TABLE_SIZE as f32;
+    let index = position as usize;
+    let first = table[index % TABLE_SIZE];
+    let next = table[(index + 1) % TABLE_SIZE];
+    first + (next - first) * (position - index as f32)
+}
+
+/// An eight-voice engine for one MIDI input stream.
+/// Rendering and event handling use fixed storage after construction.
+pub struct PolySynth {
+    sample_rate: f32,
+    voices: [VoiceSlot; VOICE_COUNT],
+    notes: [NoteOrder; 128],
+    order: u64,
+    saw_tables: Vec<f32>,
+    parameters: Parameters,
+    filter: Ramp,
+    gain: Ramp,
+    sustain: Ramp,
+    saw_mix: Ramp,
+    attack_frames: u32,
+    decay_frames: u32,
+    release_frames: u32,
+    smooth_frames: u32,
+    fade_frames: u32,
+}
+
+impl PolySynth {
+    /// Creates the engine and precomputes the band-limited oscillator tables.
+    pub fn new(sample_rate: u32) -> Option<Self> {
+        if sample_rate == 0 {
+            return None;
+        }
+        let sample_rate = sample_rate as f32;
+        let parameters = Parameters::default();
+        Some(Self {
+            sample_rate,
+            voices: std::array::from_fn(|_| VoiceSlot {
+                voice: None,
+                tail: Ramp::new(0.0),
+            }),
+            notes: [NoteOrder::default(); 128],
+            order: 0,
+            saw_tables: make_saw_tables(),
+            parameters,
+            filter: Ramp::new(Self::filter_coefficient(sample_rate, parameters.cutoff_hz)),
+            gain: Ramp::new(1.0),
+            sustain: Ramp::new(parameters.sustain),
+            saw_mix: Ramp::new(0.0),
+            attack_frames: Self::frames(sample_rate, parameters.attack_ms),
+            decay_frames: Self::frames(sample_rate, parameters.decay_ms),
+            release_frames: Self::frames(sample_rate, parameters.release_ms),
+            smooth_frames: Self::frames(sample_rate, 10.0),
+            fade_frames: Self::frames(sample_rate, 5.0),
+        })
+    }
+
+    /// Returns the current parameter targets. Continuous values may be ramping.
+    pub fn parameters(&self) -> Parameters {
+        self.parameters
+    }
+
+    /// Applies valid parameter targets. Filter, gain, sustain and waveform
+    /// ramp over 10 ms. ADSR durations take effect when each stage begins.
+    /// Returns false for out-of-range or non-finite parameters.
+    pub fn set_parameters(&mut self, parameters: Parameters) -> bool {
+        if !(20.0..=20_000.0).contains(&parameters.cutoff_hz)
+            || !(0.0..=1.0).contains(&parameters.sustain)
+            || !(-60.0..=24.0).contains(&parameters.gain_db)
+            || [
+                parameters.attack_ms,
+                parameters.decay_ms,
+                parameters.release_ms,
+            ]
+            .iter()
+            .any(|time| !(0.0..=5_000.0).contains(time))
+        {
+            return false;
+        }
+
+        self.filter.set(
+            Self::filter_coefficient(self.sample_rate, parameters.cutoff_hz),
+            self.smooth_frames,
+        );
+        self.gain
+            .set(10.0_f32.powf(parameters.gain_db / 20.0), self.smooth_frames);
+        self.sustain.set(parameters.sustain, self.smooth_frames);
+        self.saw_mix.set(
+            if parameters.waveform == Waveform::Saw {
+                1.0
+            } else {
+                0.0
+            },
+            self.smooth_frames,
+        );
+        self.attack_frames = Self::frames(self.sample_rate, parameters.attack_ms);
+        self.decay_frames = Self::frames(self.sample_rate, parameters.decay_ms);
+        self.release_frames = Self::frames(self.sample_rate, parameters.release_ms);
+        self.parameters = parameters;
+        true
+    }
+
+    /// Returns the number of occupied voices, including releasing voices.
+    pub fn active_voice_count(&self) -> usize {
+        self.voices
+            .iter()
+            .filter(|slot| slot.voice.is_some())
+            .count()
+    }
+
+    /// Allocates a free voice, then prefers the oldest releasing voice,
+    /// then the oldest held voice. Velocity zero is a Note Off.
+    pub fn note_on(&mut self, note: u8, velocity: u8) {
+        if note > 127 || velocity > 127 {
+            return;
+        }
+        if velocity == 0 {
+            self.note_off(note);
+            return;
+        }
+        let frequency = 440.0 * 2.0_f32.powf((f32::from(note) - 69.0) / 12.0);
+        let step = frequency / self.sample_rate;
+        if step >= 0.5 {
+            return;
+        }
+        let slot = self
+            .voices
+            .iter_mut()
+            .min_by_key(|slot| match &slot.voice {
+                None => (0, 0),
+                Some(voice) => match voice.envelope {
+                    Envelope::Release { order, .. } => (1, order),
+                    _ => (2, voice.started),
+                },
+            })
+            .unwrap();
+
+        if let Some(stolen) = &slot.voice {
+            slot.tail = Ramp::new(slot.tail.value + stolen.last);
+            slot.tail.set(0.0, self.fade_frames);
+        }
+        let tracker = &mut self.notes[usize::from(note)];
+        let note_id = tracker.on;
+        tracker.on += 1;
+        self.order += 1;
+        // The highest table harmonic stays below Nyquist for this note.
+        let harmonic_limit = (0.499 / step)
+            .floor()
+            .clamp(1.0, (1 << (SAW_TABLES - 1)) as f32) as usize;
+        slot.voice = Some(Voice {
+            note,
+            note_id,
+            started: self.order,
+            phase: 0.0,
+            step,
+            saw_table: harmonic_limit.ilog2() as usize,
+            velocity: f32::from(velocity) / 127.0,
+            envelope: Envelope::Attack {
+                frame: 0,
+                total: self.attack_frames,
+            },
+            level: 0.0,
+            filtered: 0.0,
+            last: 0.0,
+        });
+    }
+
+    /// Matches the oldest outstanding Note On for this pitch, including
+    /// Note Ons whose voices have since been stolen.
+    pub fn note_off(&mut self, note: u8) {
+        let Some(tracker) = self.notes.get_mut(usize::from(note)) else {
+            return;
+        };
+        if tracker.off == tracker.on {
+            return;
+        }
+        let note_id = tracker.off;
+        tracker.off += 1;
+        if let Some(voice) = self
+            .voices
+            .iter_mut()
+            .filter_map(|slot| slot.voice.as_mut())
+            .find(|voice| {
+                voice.note == note
+                    && voice.note_id == note_id
+                    && !matches!(voice.envelope, Envelope::Release { .. })
+            })
+        {
+            self.order += 1;
+            voice.release(self.release_frames, self.order);
+        }
+    }
+
+    /// Clears outstanding notes and fades all voices after input loss.
+    pub fn release(&mut self) {
+        self.notes.fill(NoteOrder::default());
+        self.order += 1;
+        for slot in &mut self.voices {
+            if let Some(voice) = &mut slot.voice {
+                voice.release(self.fade_frames, self.order);
+            }
+        }
+    }
+
+    /// Fills normalized mono PCM without heap allocations or hardware access.
+    pub fn render(&mut self, output: &mut [f32]) {
+        for sample in output {
+            let filter = self.filter.tick();
+            let gain = self.gain.tick();
+            let sustain = self.sustain.tick();
+            let saw_mix = self.saw_mix.tick();
+            let mut mixed = 0.0;
+            for slot in &mut self.voices {
+                mixed += slot.tail.tick();
+                let Some(voice) = &mut slot.voice else {
+                    continue;
+                };
+                if !voice.next_level(sustain, self.decay_frames) {
+                    slot.voice = None;
+                    continue;
+                }
+                let mut signal = 0.0;
+                if saw_mix < 1.0 {
+                    signal += (1.0 - saw_mix) * (TAU * voice.phase).sin();
+                }
+                if saw_mix > 0.0 {
+                    let offset = voice.saw_table * TABLE_SIZE;
+                    signal += saw_mix
+                        * lookup(&self.saw_tables[offset..offset + TABLE_SIZE], voice.phase);
+                }
+                voice.phase += voice.step;
+                if voice.phase >= 1.0 {
+                    voice.phase -= 1.0;
+                }
+                voice.filtered += filter * (signal - voice.filtered);
+                voice.last = voice.filtered * voice.velocity * voice.level;
+                mixed += voice.last;
+            }
+            let scaled = mixed * gain * HEADROOM;
+            let excess = scaled.abs() - KNEE;
+            *sample = if excess > 0.0 {
+                let span = LIMIT - KNEE;
+                (KNEE + span * (excess / (span + excess))).copysign(scaled)
+            } else {
+                scaled
+            };
+        }
+    }
+
+    fn frames(sample_rate: f32, ms: f32) -> u32 {
+        ((sample_rate * ms / 1_000.0).ceil() as u32).max(1)
+    }
+
+    fn filter_coefficient(sample_rate: f32, cutoff: f32) -> f32 {
+        1.0 - (-TAU * cutoff.min(sample_rate * 0.45) / sample_rate).exp()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn held(synth: &PolySynth, note: u8) -> usize {
+        synth
+            .voices
+            .iter()
+            .filter_map(|slot| slot.voice.as_ref())
+            .filter(|voice| {
+                voice.note == note && !matches!(voice.envelope, Envelope::Release { .. })
+            })
+            .count()
+    }
+
+    #[test]
+    fn ninth_note_steals_oldest_held_or_oldest_releasing_voice() {
+        let mut synth = PolySynth::new(48_000).unwrap();
+        for note in 60..68 {
+            synth.note_on(note, 127);
+        }
+        assert_eq!(synth.active_voice_count(), VOICE_COUNT);
+        synth.note_on(68, 127);
+        assert_eq!(synth.active_voice_count(), VOICE_COUNT);
+        assert_eq!(held(&synth, 60), 0);
+        assert_eq!(held(&synth, 68), 1);
+
+        synth.note_off(65);
+        synth.note_off(63);
+        synth.note_on(69, 127);
+        assert!(
+            synth
+                .voices
+                .iter()
+                .filter_map(|slot| slot.voice.as_ref())
+                .all(|voice| voice.note != 65)
+        );
+        assert!(
+            synth
+                .voices
+                .iter()
+                .filter_map(|slot| slot.voice.as_ref())
+                .any(|voice| voice.note == 63)
+        );
+        assert_eq!(held(&synth, 61), 1);
+    }
+
+    #[test]
+    fn repeated_note_offs_release_same_pitch_in_press_order() {
+        let mut synth = PolySynth::new(48_000).unwrap();
+        synth.note_on(69, 127);
+        synth.note_on(69, 100);
+        synth.render(&mut [0.0; 480]);
+        assert_eq!(held(&synth, 69), 2);
+        synth.note_off(69);
+        assert_eq!(held(&synth, 69), 1);
+        assert!(
+            synth.voices[0]
+                .voice
+                .as_ref()
+                .is_some_and(|voice| matches!(voice.envelope, Envelope::Release { .. }))
+        );
+        let mut pcm = [0.0; 480];
+        synth.render(&mut pcm);
+        assert!(pcm[240..].iter().any(|&sample| sample != 0.0));
+        synth.note_on(69, 0);
+        synth.render(&mut pcm);
+        assert!(pcm[239..].iter().all(|&sample| sample == 0.0));
+    }
+
+    #[test]
+    fn stale_note_off_cannot_stop_the_replacement_of_the_same_pitch() {
+        let mut synth = PolySynth::new(48_000).unwrap();
+        for note in 60..68 {
+            synth.note_on(note, 127);
+        }
+        synth.note_on(60, 110);
+        synth.note_off(60);
+        assert_eq!(held(&synth, 60), 1);
+        synth.note_off(60);
+        assert_eq!(held(&synth, 60), 0);
+
+        synth.release();
+        synth.note_on(60, 127);
+        synth.note_off(60);
+        assert_eq!(held(&synth, 60), 0);
+    }
+
+    #[test]
+    fn continuous_parameters_ramp_and_land_on_target() {
+        let mut synth = PolySynth::new(48_000).unwrap();
+        synth.note_on(69, 127);
+        synth.render(&mut [0.0; 5_280]);
+        let previous = [
+            synth.filter.value,
+            synth.gain.value,
+            synth.sustain.value,
+            synth.saw_mix.value,
+        ];
+        let parameters = Parameters {
+            waveform: Waveform::Saw,
+            cutoff_hz: 800.0,
+            sustain: 0.35,
+            gain_db: -18.0,
+            ..synth.parameters()
+        };
+        assert!(synth.set_parameters(parameters));
+        let ramps = |synth: &PolySynth| [synth.filter, synth.gain, synth.sustain, synth.saw_mix];
+        assert_eq!(ramps(&synth).map(|ramp| ramp.value), previous);
+        let mut start = [0.0];
+        synth.render(&mut start);
+        for (ramp, old) in ramps(&synth).into_iter().zip(previous) {
+            assert!((ramp.value - old).abs() < (ramp.target - old).abs() / 100.0);
+            assert_ne!(ramp.value, old);
+        }
+        assert!(start[0].is_finite());
+        synth.render(&mut [0.0; 479]);
+        assert!(ramps(&synth).iter().all(|ramp| ramp.value == ramp.target));
+        assert!(!synth.set_parameters(Parameters {
+            gain_db: f32::NAN,
+            ..parameters
+        }));
+        assert_eq!(synth.parameters(), parameters);
+    }
+
+    #[test]
+    fn adsr_stage_boundaries_and_peak_limit_are_respected() {
+        let mut synth = PolySynth::new(48_000).unwrap();
+        assert!(synth.set_parameters(Parameters {
+            attack_ms: 10.0,
+            decay_ms: 20.0,
+            sustain: 0.5,
+            release_ms: 30.0,
+            gain_db: 24.0,
+            ..synth.parameters()
+        }));
+        for _ in 0..VOICE_COUNT {
+            synth.note_on(69, 127);
+        }
+        let mut pcm = [0.0_f32; 960];
+        synth.render(&mut pcm[..480]);
+        let peak = pcm[..480]
+            .iter()
+            .map(|sample| sample.abs())
+            .fold(0.0, f32::max);
+        assert!(peak > KNEE && peak < LIMIT);
+        assert_eq!(synth.voices[0].voice.as_ref().unwrap().level, 1.0);
+        synth.render(&mut pcm);
+        assert_eq!(synth.voices[0].voice.as_ref().unwrap().level, 0.5);
+        for _ in 0..VOICE_COUNT {
+            synth.note_off(69);
+        }
+        synth.render(&mut [0.0; 1_439]);
+        assert_eq!(synth.active_voice_count(), VOICE_COUNT);
+        synth.render(&mut pcm[..1]);
+        assert_eq!(synth.active_voice_count(), 0);
+        assert_eq!(pcm[0], 0.0);
+    }
+
+    #[test]
+    fn saw_table_keeps_harmonics_below_nyquist_and_filters_high_frequency() {
+        let mut synth = PolySynth::new(48_000).unwrap();
+        assert!(synth.set_parameters(Parameters {
+            waveform: Waveform::Saw,
+            ..synth.parameters()
+        }));
+        synth.note_on(105, 127); // A7, 3520 Hz
+        let voice = synth.voices[0].voice.as_ref().unwrap();
+        assert!(voice.step * ((1 << voice.saw_table) as f32) < 0.5);
+        synth.render(&mut [0.0; 5_280]);
+        let mut wide = [0.0; 2_400];
+        synth.render(&mut wide);
+        let component = |hz: f32| {
+            let (mut real, mut imag) = (0.0, 0.0);
+            for (frame, sample) in wide.iter().enumerate() {
+                let (sin, cos) = (TAU * hz * frame as f32 / 48_000.0).sin_cos();
+                real += sample * cos;
+                imag += sample * sin;
+            }
+            (real * real + imag * imag).sqrt() / wide.len() as f32
+        };
+        assert!(component(7_040.0) > 0.01, "saw includes a second harmonic");
+        assert!(
+            component(23_360.0) < 0.0001,
+            "seventh harmonic must not alias"
+        );
+        assert!(synth.set_parameters(Parameters {
+            cutoff_hz: 150.0,
+            ..synth.parameters()
+        }));
+        synth.render(&mut [0.0; 960]);
+        let mut filtered = [0.0; 2_400];
+        synth.render(&mut filtered);
+        let energy = |pcm: &[f32]| pcm.iter().map(|sample| sample * sample).sum::<f32>();
+        assert!(energy(&filtered) < energy(&wide) * 0.01);
+    }
+}

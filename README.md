@@ -1,19 +1,24 @@
 # Raspberry Pi シンセサイザー設計
 
+![Raspberry Pi 5 シンセサイザーの全体構成。USB MIDI 鍵盤から Rust 音源と USB オーディオを経由してスピーカーへ出力し、外部 PC は SSH トンネル経由で状態とパラメーターを参照する。](docs/images/system-block-diagram.png)
+
 日本語 · [English](docs/design.en.md) · [简体中文](docs/design.zh-CN.md) · [Docker テスト手順](docs/docker-testing.md)
 
-USB MIDI 鍵盤で演奏し、USB オーディオ機器からステレオ出力する、オフライン動作のポリフォニック・シンセサイザーの初版設計案。基準機は Raspberry Pi 4 Model B とし、音源を先に実装して実機で性能を測る。
+USB MIDI 鍵盤で演奏し、USB オーディオ機器からステレオ出力する、オフライン動作のポリフォニック・シンセサイザーの初版設計案。基準機は Raspberry Pi 5 とし、音源を先に実装して実機で性能を測る。
 
 ## ハードウェアと OS
 
 | 項目 | 初版の構成 |
 | --- | --- |
-| 本体と OS | Raspberry Pi 4 Model B、microSD、Raspberry Pi OS Lite 64-bit |
-| 電源 | 5 V / 3 A の USB-C 電源。USB 機器を含めた構成で低電圧や発熱を確認する |
+| 本体と OS | Raspberry Pi 5、microSD、Raspberry Pi OS Lite 64-bit |
+| 電源 | Raspberry Pi 公式 27 W USB-C PD 電源。5 V 系で 5 A を供給できる構成とする |
+| 冷却 | Raspberry Pi Active Cooler。USB 機器を接続した状態で低電圧、温度、サーマルスロットリングを確認する |
 | 演奏入力 | USB MIDI クラス準拠の鍵盤またはコントローラー |
 | 音声出力 | USB Audio クラス準拠の機器。48 kHz・2 ch の出力対応を確認し、ライン入力付きのアンプまたはアクティブスピーカーへ接続する |
 
-[Raspberry Pi の接続・電源ガイド](https://www.raspberrypi.com/documentation/computers/getting-started.html) · [Raspberry Pi OS](https://www.raspberrypi.com/software/operating-systems/)
+Raspberry Pi 5 のステレオ出力には外付け USB オーディオ機器を使う。本体に 3.5 mm アナログ音声端子はない。
+
+[Raspberry Pi 5 のハードウェア仕様](https://www.raspberrypi.com/documentation/computers/raspberry-pi.html) · [Raspberry Pi 5 の製品発表](https://www.raspberrypi.com/news/introducing-raspberry-pi-5/) · [Raspberry Pi OS](https://www.raspberrypi.com/software/operating-systems/)
 
 ## ソフトウェア構成
 
@@ -36,7 +41,7 @@ USB MIDI → ALSA Sequencer → 有界イベントキュー → Rust 音源 → 
 1. `aplay -l` と `aconnect -l` で機器を確認する。PCM は 48 kHz・ステレオ・128 フレーム周期・3 周期のバッファを初期値とし、ALSA が実際に受理した値を記録する。128 フレームは約 2.67 ms の処理周期で、演奏時の総遅延は別に測る。
 2. 8 音の持続演奏と連続 CC を組み合わせて 30 分間動かす。初期の合格目標は xrun 0 件。安定しない場合は 256 フレーム周期で再測定し、遅延と安定性を比較する。
 3. MIDI 送信と同時にトリガーを出す試験器を使い、トリガーとライン出力の立ち上がりを同じ計測器で記録する。短いアタックの音色で 100 回測定し、発音遅延の中央値と p95 を記録する。初期目標は p95 で 20 ms 以下。
-4. 同音連打、9 音目の発音、MIDI・オーディオの抜き差し、破損プリセットを確認する。測定表には Pi の型番、OS、音声機器、実効 PCM 設定、温度、xrun 件数を残す。
+4. 同音連打、9 音目の発音、MIDI・オーディオの抜き差し、破損プリセットを確認する。測定表には Pi の型番、OS、音声機器、実効 PCM 設定、電源・冷却構成、温度、低電圧とサーマルスロットリングの有無、xrun 件数を残す。
 
 ## ロードマップ
 

@@ -1,0 +1,11 @@
+[package]
+name = "raspberry-pi-synth"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+
+[target.'cfg(target_os = "linux")'.dependencies]
+alsa = "0.12.1"
+libc = "0.2"
+rtrb = "0.3"

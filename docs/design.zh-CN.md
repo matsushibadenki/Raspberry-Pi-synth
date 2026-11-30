@@ -2,11 +2,11 @@
 
 [日本語](../README.md) · [English](design.en.md) · 简体中文 · [Docker 测试指南](docker-testing.md)
 
-首版拟实现一台可离线运行的复音合成器。以 Raspberry Pi 4 Model B 为基准，使用 USB MIDI 键盘演奏，通过 USB 音频设备输出立体声。
+首版拟实现一台可离线运行的复音合成器。以 Raspberry Pi 5 为基准，使用 USB MIDI 键盘演奏，通过 USB 音频设备输出立体声。
 
 ## 硬件与操作系统
 
-使用 microSD 安装 64 位 Raspberry Pi OS Lite，并采用 5 V / 3 A USB-C 电源。键盘和音频设备应符合相应的 USB 类规范。确认音频设备支持 48 kHz 立体声输出，将线路输出连接到功放或有源音箱。接齐 USB 外设后检查欠压和温度。 [Raspberry Pi 入门指南](https://www.raspberrypi.com/documentation/computers/getting-started.html) · [Raspberry Pi OS](https://www.raspberrypi.com/software/operating-systems/)
+使用 microSD 安装 64 位 Raspberry Pi OS Lite，使用支持 5 V 档位供电 5 A 的官方 27 W USB-C PD 电源，并安装 Raspberry Pi Active Cooler。键盘和音频设备应符合相应的 USB 类规范。确认音频设备支持 48 kHz 立体声输出，将线路输出连接到功放或有源音箱。Pi 5 机身没有 3.5 mm 模拟音频接口。接齐 USB 外设后检查欠压、温度和过热降频。 [Raspberry Pi 5 硬件文档](https://www.raspberrypi.com/documentation/computers/raspberry-pi.html) · [Raspberry Pi 5 发布公告](https://www.raspberrypi.com/news/introducing-raspberry-pi-5/) · [Raspberry Pi OS](https://www.raspberrypi.com/software/operating-systems/)
 
 ## MIDI 与音频引擎
 
@@ -27,7 +27,7 @@ USB MIDI → ALSA Sequencer → 有界事件队列 → Rust 音频引擎 → ALS
 1. 用 `aplay -l` 与 `aconnect -l` 确认设备。初始设置为 48 kHz 立体声、每周期 128 帧、缓冲区 3 个周期。记录 ALSA 实际接受的配置。128 帧的处理周期约为 2.67 ms，演奏的端到端延迟需单独测量。
 2. 保持 8 音同时发声并持续发送 MIDI CC，运行 30 分钟，目标为零次 xrun。如果运行不稳定，将周期调整为 256 帧后复测，比较延迟和稳定性。
 3. 用测试装置同时发出 MIDI 和触发信号，在同一仪器上记录触发信号及线路输出的起音。用短起音预设测量 100 次，记录延迟中位数和 p95。初始目标为 p95 ≤ 20 ms。
-4. 检查同音连击、第 9 个音符的发音分配、USB MIDI 与音频设备重连，以及损坏预设的处理。记录 Pi 型号、操作系统、音频设备、实际 PCM 配置、温度和 xrun 次数。
+4. 检查同音连击、第 9 个音符的发音分配、USB MIDI 与音频设备重连，以及损坏预设的处理。记录 Pi 型号、操作系统、音频设备、实际 PCM 配置、供电与散热配置、温度、欠压与过热降频情况以及 xrun 次数。
 
 ## 路线图
 

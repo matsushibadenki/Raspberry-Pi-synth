@@ -2,11 +2,11 @@
 
 [日本語](../README.md) · English · [简体中文](design.zh-CN.md) · [Docker testing guide](docker-testing.md)
 
-The proposed MVP is an offline polyphonic instrument. A USB MIDI keyboard controls a Raspberry Pi 4 Model B, and a USB audio device provides stereo output.
+The proposed MVP is an offline polyphonic instrument. A USB MIDI keyboard controls a Raspberry Pi 5, and a USB audio device provides stereo output.
 
 ## Hardware and operating system
 
-Use Raspberry Pi OS Lite (64-bit) on microSD with a 5 V / 3 A USB-C power supply. Use class-compliant USB MIDI and USB Audio devices. Verify that the audio device supports 48 kHz stereo output and connect its line outputs to an amplifier or powered speakers. Check for undervoltage and thermal issues with the full USB setup connected. [Raspberry Pi setup guide](https://www.raspberrypi.com/documentation/computers/getting-started.html) · [Raspberry Pi OS](https://www.raspberrypi.com/software/operating-systems/)
+Use Raspberry Pi OS Lite (64-bit) on microSD with the official 27 W USB-C PD power supply, capable of supplying 5 A at the 5 V profile. Fit a Raspberry Pi Active Cooler. Use class-compliant USB MIDI and USB Audio devices. Verify that the audio device supports 48 kHz stereo output and connect its line outputs to an amplifier or powered speakers. The Pi 5 has no onboard 3.5 mm analog audio jack. Check for undervoltage, high temperatures, and thermal throttling with all USB devices connected. [Raspberry Pi 5 hardware documentation](https://www.raspberrypi.com/documentation/computers/raspberry-pi.html) · [Raspberry Pi 5 announcement](https://www.raspberrypi.com/news/introducing-raspberry-pi-5/) · [Raspberry Pi OS](https://www.raspberrypi.com/software/operating-systems/)
 
 ## MIDI and audio engine
 
@@ -27,7 +27,7 @@ Presets and settings ──────→ control thread ────→ same e
 1. List devices with `aplay -l` and `aconnect -l`. Start at 48 kHz stereo with a 128-frame period and a three-period buffer. Record the values accepted by ALSA. A 128-frame period takes about 2.67 ms at 48 kHz. Measure end-to-end latency separately.
 2. Run eight sustained voices and continuous MIDI CC for 30 minutes. Target zero xruns. If unstable, retest with a 256-frame period and compare latency and stability.
 3. Use a test device that emits MIDI and a trigger together. Capture the trigger and line output on the same instrument. Use a short-attack patch, collect 100 samples, and report median and p95 latency. The initial target is p95 ≤ 20 ms.
-4. Check repeated notes, ninth-note voice stealing, USB MIDI and audio reconnection, and malformed presets. Record the Pi model, OS, audio device, effective PCM settings, temperature, and xrun count.
+4. Check repeated notes, ninth-note voice stealing, USB MIDI and audio reconnection, and malformed presets. Record the Pi model, OS, audio device, effective PCM settings, power and cooling setup, temperature, undervoltage and thermal throttling events, and xrun count.
 
 ## Roadmap
 
