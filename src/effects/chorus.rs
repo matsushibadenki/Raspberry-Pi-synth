@@ -1,19 +1,22 @@
 //! Quadrature and cross-channel modulation adapted from Synth's Dimension effect.
 
+use super::tap_fade::TapFade;
 use crate::{audio::StereoFrame, ramp::Ramp};
 
 pub struct DimensionChorus {
     line: Vec<StereoFrame>,
     cursor: usize,
     phase: usize,
-    phase_step: usize,
+    phase_step: Ramp,
     lfo: &'static [f32; 1 << TABLE_BITS],
-    base_frames: f64,
-    width_frames: f64,
+    delay: TapFade<(f64, f64)>,
+    rate: f64,
+    studio: bool,
+    depth: f64,
     mix: Ramp,
     cross: bool,
-    feedback: f32,
-    damping: f32,
+    feedback: Ramp,
+    damping: Ramp,
     filtered: StereoFrame,
     smoothing_frames: u32,
 }
@@ -28,9 +31,7 @@ impl DimensionChorus {
         if !(44_100..=384_000).contains(&rate) || !(0.0..=1.0).contains(&mix) {
             return None;
         }
-        Some(Self::configured(
-            rate, mix, 0.35, 17.0, 4.2, 0.12, true, 1.0,
-        ))
+        Self::configured(rate, mix, 0.35, 17.0, 4.2, 0.12, true, 1.0).ok()
     }
 
     pub(super) fn from_graph(
@@ -38,7 +39,7 @@ impl DimensionChorus {
         studio: bool,
         mode: u8,
         [speed, depth, manual, regen, mix]: [f32; 5],
-    ) -> Self {
+    ) -> std::io::Result<Self> {
         let speed = f64::from(speed);
         let manual = f64::from(manual);
         let hz = if studio {
@@ -47,14 +48,7 @@ impl DimensionChorus {
             0.03 * (5.0_f64 / 0.03).powf(speed)
         };
         let cross = mode == 0;
-        let base = if cross {
-            8.0 + manual * 18.0
-        } else if studio {
-            0.7 + manual * 9.0
-        } else {
-            0.3 + manual * 11.7
-        };
-        let width = if cross { 7.0 } else { (base * 0.9).min(5.0) } * f64::from(depth);
+        let (base, width) = Self::tap(studio, cross, manual, depth.into());
         let feedback = if cross {
             0.2
         } else if mode == 2 {
@@ -69,7 +63,42 @@ impl DimensionChorus {
         } else {
             1.0
         };
-        Self::configured(rate, mix.into(), hz, base, width, feedback, cross, damping)
+        let mut effect =
+            Self::configured(rate, mix.into(), hz, base, width, feedback, cross, damping)?;
+        effect.studio = studio;
+        effect.depth = depth.into();
+        Ok(effect)
+    }
+
+    fn tap(studio: bool, cross: bool, manual: f64, depth: f64) -> (f64, f64) {
+        let (minimum, span) = Self::time_range(studio, cross);
+        let base = minimum + manual * span;
+        let width = if cross { 7.0 } else { (base * 0.9).min(5.0) } * depth;
+        (base, width)
+    }
+
+    fn time_range(studio: bool, cross: bool) -> (f64, f64) {
+        if cross {
+            (8.0, 18.0)
+        } else if studio {
+            (0.7, 9.0)
+        } else {
+            (0.3, 11.7)
+        }
+    }
+
+    pub(super) fn time_unit(&self, ms: f64) -> Option<f64> {
+        let (minimum, span) = Self::time_range(self.studio, self.cross);
+        ((minimum..=minimum + span).contains(&ms)).then(|| (ms - minimum) / span)
+    }
+
+    pub(super) fn delay_time_ms(&self) -> Option<f64> {
+        Some(self.delay.target.0 * 1_000.0 / self.rate)
+    }
+
+    pub(super) fn set_time(&mut self, unit: f64) {
+        let (base, width) = Self::tap(self.studio, self.cross, unit, self.depth);
+        self.delay.target = (base * self.rate / 1_000.0, width * self.rate / 1_000.0);
     }
 
     fn configured(
@@ -81,29 +110,31 @@ impl DimensionChorus {
         feedback: f32,
         cross: bool,
         damping: f32,
-    ) -> Self {
+    ) -> std::io::Result<Self> {
         let rate_f64 = f64::from(rate);
         let base_frames = base * rate_f64 / 1_000.0;
         let width_frames = width * rate_f64 / 1_000.0;
-        Self {
-            line: vec![[0.0; 2]; (base_frames + width_frames).ceil() as usize + 2],
+        Ok(Self {
+            line: super::rack::buffer((rate_f64 * 0.033).ceil() as usize + 2)?,
             cursor: 0,
             phase: 0,
-            phase_step: (hz * PHASE_LENGTH as f64 / rate_f64).round() as usize,
+            phase_step: Ramp::new(hz * PHASE_LENGTH as f64 / rate_f64),
             lfo: LFO.get_or_init(|| {
                 std::array::from_fn(|i| {
                     (std::f32::consts::TAU * i as f32 / (1 << TABLE_BITS) as f32).sin()
                 })
             }),
-            base_frames,
-            width_frames,
+            delay: TapFade::new((base_frames, width_frames)),
+            rate: rate_f64,
+            studio: false,
+            depth: 0.6,
             mix: Ramp::new(mix),
-            feedback,
+            feedback: Ramp::new(feedback.into()),
             cross,
-            damping,
+            damping: Ramp::new(damping.into()),
             filtered: [0.0; 2],
             smoothing_frames: rate.div_ceil(100),
-        }
+        })
     }
 
     pub fn set_mix(&mut self, mix: f64) -> bool {
@@ -112,6 +143,23 @@ impl DimensionChorus {
         }
         self.mix.set(mix, self.smoothing_frames);
         true
+    }
+
+    pub(super) fn retarget(&mut self, next: &Self, tap_changed: bool, mix_changed: bool) {
+        if mix_changed {
+            self.set_mix(next.mix.target);
+        }
+        if tap_changed {
+            self.delay.target = next.delay.target;
+            self.depth = next.depth;
+        }
+        for (current, next) in [
+            (&mut self.phase_step, next.phase_step),
+            (&mut self.feedback, next.feedback),
+            (&mut self.damping, next.damping),
+        ] {
+            current.set(next.target, self.smoothing_frames);
+        }
     }
 
     pub fn reset(&mut self) {
@@ -125,23 +173,24 @@ impl DimensionChorus {
         for frame in frames {
             let a = self.lfo(self.phase);
             let b = self.lfo(self.phase + PHASE_LENGTH / 4);
-            self.phase = (self.phase + self.phase_step) & (PHASE_LENGTH - 1);
-            let left = self.read(self.base_frames + self.width_frames * a)[0];
-            let right = self.read(self.base_frames + self.width_frames * b)[1];
-            let mut wet = [left, right];
-            if self.cross {
-                let cross = self.read(self.base_frames - self.width_frames * b);
-                wet = [(left + cross[1]) * 0.5, (right - cross[0]) * 0.5];
+            self.phase =
+                (self.phase + self.phase_step.tick().round() as usize) & (PHASE_LENGTH - 1);
+            let (delay, fade) = self.delay.tick(self.smoothing_frames);
+            let mut wet = self.read_modulated(delay, a, b);
+            if let Some((next, mix)) = fade {
+                wet = super::rack::blend(wet, self.read_modulated(next, a, b), mix);
             }
-            if self.damping != 1.0 {
+            let damping = self.damping.tick() as f32;
+            if damping != 1.0 {
                 for (state, sample) in self.filtered.iter_mut().zip(&mut wet) {
-                    *state += (*sample - *state) * self.damping;
+                    *state += (*sample - *state) * damping;
                     *sample = *state;
                 }
             }
             let mix = self.mix.tick() as f32;
+            let feedback = self.feedback.tick() as f32;
             self.line[self.cursor] =
-                std::array::from_fn(|ch| (frame[ch] + self.feedback * wet[ch]).tanh());
+                std::array::from_fn(|ch| (frame[ch] + feedback * wet[ch]).tanh());
             self.cursor += 1;
             if self.cursor == self.line.len() {
                 self.cursor = 0;
@@ -149,6 +198,17 @@ impl DimensionChorus {
             for (dry, wet) in frame.iter_mut().zip(wet) {
                 *dry += (wet - *dry) * mix;
             }
+        }
+    }
+
+    fn read_modulated(&self, (base, width): (f64, f64), a: f64, b: f64) -> StereoFrame {
+        let left = self.read(base + width * a)[0];
+        let right = self.read(base + width * b)[1];
+        if self.cross {
+            let cross = self.read(base - width * b);
+            [(left + cross[1]) * 0.5, (right - cross[0]) * 0.5]
+        } else {
+            [left, right]
         }
     }
 

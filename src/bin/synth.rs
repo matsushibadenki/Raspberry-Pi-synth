@@ -7,6 +7,10 @@ mod alsa_runtime;
 mod bank_reload;
 
 #[cfg(target_os = "linux")]
+#[path = "../effect_reload.rs"]
+mod effect_reload;
+
+#[cfg(target_os = "linux")]
 #[path = "../monitor.rs"]
 mod monitor;
 

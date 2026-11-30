@@ -9,9 +9,7 @@ use alsa::poll::{self, Descriptors, Flags};
 use alsa::seq::{Connect, EvCtrl, EvNote, Event, EventType};
 use raspberry_pi_synth::PolySynth;
 use raspberry_pi_synth::audio::{LinearGain, MixStrip, StereoFrame};
-use raspberry_pi_synth::effects::{
-    self, DimensionChorus, EffectGraph, EffectRack, SkyReverb, StereoDelay,
-};
+use raspberry_pi_synth::effects::{self, DimensionChorus, EffectRack, SkyReverb, StereoDelay};
 use raspberry_pi_synth::hardware::midi::{
     self as midi_device, Connection, InputName, InputSelector,
 };
@@ -26,7 +24,8 @@ use raspberry_pi_synth::ump::RouteAddress;
 use rtrb::{Consumer, Producer, RingBuffer};
 
 use crate::bank_reload::LiveProgramBanks;
-use crate::monitor::{self, EngineState, Publisher, RouteStatus, RouteStatuses, Status};
+use crate::effect_reload::{Generation, GraphLoader, GraphSave};
+use crate::monitor::{self, EngineState, Publisher, RouteStatus, Status};
 
 const QUEUE_CAPACITY: usize = 256;
 const MULTI_ROUTE_QUEUE_CAPACITY: usize = 1024;
@@ -72,6 +71,11 @@ struct Route {
     pending_bank: u16,
     selected_bank: u16,
     active_program: Option<ProgramAddress>,
+    graph_save_held: [bool; 2],
+    graph_program: ProgramAddress,
+    effect_bank: u16,
+    effect_cc_bank: u16,
+    graph_saves: [Option<GraphSave>; 2],
 }
 
 impl Route {
@@ -79,7 +83,7 @@ impl Route {
         address: RouteAddress,
         rate: u32,
         patch: Patch,
-        sound: SoundOptions<'_>,
+        sound: SoundOptions,
     ) -> Result<Self, Box<dyn Error>> {
         let mut synth = match sound.instrument {
             InstrumentKind::Analog => PolySynth::new_analog(rate),
@@ -102,6 +106,14 @@ impl Route {
             pending_bank: 0,
             selected_bank: 0,
             active_program: None,
+            graph_save_held: [false; 2],
+            graph_program: ProgramAddress {
+                bank: 0,
+                program: 0,
+            },
+            effect_bank: 0,
+            effect_cc_bank: 0,
+            graph_saves: [None; 2],
         })
     }
 
@@ -119,6 +131,15 @@ impl Route {
                     _ => self.pending_bank,
                 };
                 let address = ProgramAddress { bank, program };
+                let effect_bank = match message {
+                    Message::Midi2ProgramChange { bank: None, .. } => self.effect_bank,
+                    _ => bank,
+                };
+                self.effect_bank = effect_bank;
+                self.select_effect_program(ProgramAddress {
+                    bank: effect_bank,
+                    program,
+                });
                 if let Some(patch) = programs.as_mut().and_then(|banks| banks.get(address)) {
                     self.synth.set_parameters(patch.parameters);
                     self.output.set(patch.output);
@@ -130,6 +151,7 @@ impl Route {
                 }
             }
             Message::InputReset => {
+                self.graph_save_held.fill(false);
                 self.pending_bank = self.selected_bank;
                 if let Some(rack) = &mut self.output.rack {
                     rack.release_controls();
@@ -137,20 +159,71 @@ impl Route {
                 self.apply_instrument_midi(message);
             }
             Message::ControlChange {
-                number: number @ (10 | 11 | 16..=19 | 91 | 93 | 102..=106),
+                number: number @ 114..=116,
+                value,
+            } => {
+                self.apply_effect_selector(number, ControlValue::Midi1(value));
+            }
+            Message::Midi2ControlChange {
+                number: number @ 114..=116,
+                value,
+            } => {
+                self.apply_effect_selector(number, ControlValue::Midi2(value));
+            }
+            Message::ControlChange {
+                number: number @ (10 | 11 | 16..=31 | 85..=87 | 91 | 93 | 102..=111),
                 value,
             } => {
                 self.output
                     .apply_control(number, ControlValue::Midi1(value));
             }
             Message::Midi2ControlChange {
-                number: number @ (10 | 11 | 16..=19 | 91 | 93 | 102..=106),
+                number: number @ (10 | 11 | 16..=31 | 85..=87 | 91 | 93 | 102..=111),
                 value,
             } => {
                 self.output
                     .apply_control(number, ControlValue::Midi2(value));
             }
             message => self.apply_instrument_midi(message),
+        }
+    }
+
+    fn apply_effect_selector(&mut self, number: u8, value: ControlValue) {
+        let value = value.selector();
+        match number {
+            114 => self.effect_cc_bank = (self.effect_cc_bank & 0x7f) | (u16::from(value) << 7),
+            115 => self.effect_cc_bank = (self.effect_cc_bank & !0x7f) | u16::from(value),
+            116 => self.select_effect_program(ProgramAddress {
+                bank: self.effect_cc_bank,
+                program: value,
+            }),
+            _ => unreachable!("effect-only selector"),
+        }
+    }
+
+    fn select_effect_program(&mut self, address: ProgramAddress) {
+        self.graph_program = address;
+        if let Some(rack) = &mut self.output.rack {
+            rack.select_program(address);
+        }
+    }
+
+    fn request_graph_save(&mut self, number: u8, value: ControlValue, revision: u64) {
+        let on = value.is_on();
+        if std::mem::replace(&mut self.graph_save_held[usize::from(number - 112)], on) || !on {
+            return;
+        }
+        if let Some(rack) = &self.output.rack {
+            self.graph_saves[usize::from(number - 112)] = Some(GraphSave {
+                revision,
+                address: self.address,
+                controls: if number == 113 {
+                    rack.program_snapshot()
+                } else {
+                    rack.controls()
+                },
+                program: (number == 113).then_some(self.graph_program),
+            });
         }
     }
 
@@ -205,10 +278,17 @@ impl Route {
                 && self.output.reverb.is_none()
                 && self
                     .output
+                    .tail
+                    .as_ref()
+                    .is_none_or(|rack| !rack.has_tail())
+                && self.output.graph_transition.is_none()
+                && self
+                    .output
                     .rack
                     .as_ref()
                     .is_none_or(EffectRack::is_passthrough)
             {
+                self.output.last_frame = [0.0; 2];
                 self.output.strip.advance_silence(range.len());
                 self.output.delay.advance_silence(range.len());
                 return;
@@ -241,11 +321,10 @@ impl Route {
 }
 
 #[derive(Clone, Copy, Default)]
-struct SoundOptions<'a> {
+struct SoundOptions {
     instrument: InstrumentKind,
     chorus_mix: Option<f64>,
     reverb_mix: Option<f64>,
-    graph: Option<&'a EffectGraph>,
 }
 
 struct Renderer {
@@ -257,6 +336,9 @@ struct Renderer {
     queue_capacity: usize,
     accept_after: Option<Instant>,
     programs: Option<LiveProgramBanks>,
+    graph_loader: Option<GraphLoader>,
+    retiring_graphs: Option<Generation>,
+    graph_revision: u64,
 }
 
 impl Renderer {
@@ -264,11 +346,8 @@ impl Renderer {
         sample_rate: u32,
         addresses: &[RouteAddress],
         patch: Patch,
-        sound: SoundOptions<'_>,
+        sound: SoundOptions,
     ) -> Result<(Self, MidiSender), Box<dyn Error>> {
-        if let Some(graph) = sound.graph {
-            graph.check_route_storage(sample_rate, addresses.len())?;
-        }
         let routes = addresses
             .iter()
             .map(|&address| Route::new(address, sample_rate, patch, sound))
@@ -290,6 +369,9 @@ impl Renderer {
                 queue_capacity,
                 accept_after: None,
                 programs: None,
+                graph_loader: None,
+                retiring_graphs: None,
+                graph_revision: 0,
             },
             MidiSender {
                 queue: producer,
@@ -307,6 +389,72 @@ impl Renderer {
             SoundOptions::default(),
         )
         .unwrap()
+    }
+
+    fn install_graphs(&mut self, graphs: &mut Generation) {
+        self.graph_revision = graphs.revision;
+        for (route, rack) in self.routes.iter_mut().zip(&mut graphs.racks) {
+            let output = &mut route.output;
+            if let (Some(next), Some(previous)) = (rack.as_mut(), output.rack.as_mut()) {
+                if next.inherit(previous, self.sample_rate) {
+                    output.graph_transition = Some(GraphTransition {
+                        previous: output.last_frame,
+                        correction: [0.0; 2],
+                        remaining: self.sample_rate.div_ceil(200),
+                        starting: true,
+                    });
+                }
+            }
+            std::mem::swap(&mut output.rack, rack);
+            if rack.as_ref().is_some_and(EffectRack::has_tail) {
+                std::mem::swap(&mut output.tail, rack);
+            }
+        }
+    }
+
+    fn service_graphs(&mut self) {
+        let Some(loader) = &mut self.graph_loader else {
+            return;
+        };
+        if self.retiring_graphs.is_none() && !loader.retired.is_full() {
+            if let Ok(mut next) = loader.updates.pop() {
+                self.install_graphs(&mut next);
+                self.retiring_graphs = Some(next);
+            }
+        }
+        let loader = self.graph_loader.as_mut().expect("graph loader");
+        if let Ok(saved) = loader.saved_programs.pop() {
+            if saved.revision == self.graph_revision {
+                if let Some(route) = self
+                    .routes
+                    .iter_mut()
+                    .find(|route| route.address == saved.address)
+                {
+                    if let (Some(rack), Some(program)) = (&mut route.output.rack, saved.program) {
+                        rack.register_program(program, saved.controls);
+                    }
+                }
+            }
+        }
+        if let Some(retiring) = &mut self.retiring_graphs {
+            for (route, old) in self.routes.iter_mut().zip(&mut retiring.racks) {
+                if route
+                    .output
+                    .tail
+                    .as_ref()
+                    .is_some_and(|rack| !rack.has_tail())
+                {
+                    std::mem::swap(&mut route.output.tail, old);
+                }
+            }
+            if self.routes.iter().all(|route| route.output.tail.is_none()) {
+                let loader = self.graph_loader.as_mut().expect("graph loader");
+                let retired = self.retiring_graphs.take().expect("retiring graph");
+                if let Err(error) = loader.retired.push(retired) {
+                    unreachable!("reserved graph retirement slot: {error}");
+                }
+            }
+        }
     }
 
     fn restart_pcm(&mut self, now: Instant) {
@@ -350,6 +498,7 @@ impl Renderer {
             self.overflow.store(false, Ordering::Release);
         }
 
+        self.service_graphs();
         mix.fill([0.0; 2]);
         if self.routes.len() == 1 {
             mono.fill(0.0);
@@ -381,10 +530,41 @@ impl Renderer {
                 }
             } else if let Some(route) = self.routes.get_mut(usize::from(event.route)) {
                 route.render_to(frame, mono, scratch, mix);
-                route.apply(event.message, &mut self.programs);
+                match event.message {
+                    Message::ControlChange {
+                        number: number @ (112 | 113),
+                        value,
+                    } => {
+                        route.request_graph_save(
+                            number,
+                            ControlValue::Midi1(value),
+                            self.graph_revision,
+                        );
+                    }
+                    Message::Midi2ControlChange {
+                        number: number @ (112 | 113),
+                        value,
+                    } => {
+                        route.request_graph_save(
+                            number,
+                            ControlValue::Midi2(value),
+                            self.graph_revision,
+                        );
+                    }
+                    message => route.apply(message, &mut self.programs),
+                }
             }
         }
         for route in &mut self.routes {
+            if let Some(loader) = &mut self.graph_loader {
+                for pending in &mut route.graph_saves {
+                    if let Some(save) = pending {
+                        if loader.saves.push(*save).is_ok() {
+                            *pending = None;
+                        }
+                    }
+                }
+            }
             route.render_to(frames, mono, scratch, mix);
         }
         effects::limit_peaks(mix);
@@ -619,9 +799,8 @@ fn publish_monitor(
     xruns: u64,
 ) {
     if let Some(publisher) = publisher {
-        publisher.publish(Instant::now(), || {
+        publisher.publish(Instant::now(), |routes| {
             let primary = &renderer.routes[0];
-            let mut routes = RouteStatuses::default();
             let mut active_voices = 0;
             for route in &renderer.routes {
                 let voices = if pcm_config.is_some() {
@@ -636,6 +815,7 @@ fn publish_monitor(
                     active_voices: voices,
                     bank_number: route.active_program.map(|address| address.bank),
                     program_number: route.active_program.map(|address| address.program),
+                    effects: route.output.rack.as_ref().map(EffectRack::status),
                 });
             }
             let status = Status {
@@ -657,7 +837,6 @@ fn publish_monitor(
                 primary.synth.parameters(),
                 primary.output.parameters,
                 primary.active_program,
-                routes,
             )
         });
     }
@@ -694,12 +873,23 @@ impl OutputOverrides {
     }
 }
 
+struct GraphTransition {
+    previous: StereoFrame,
+    correction: StereoFrame,
+    remaining: u32,
+    starting: bool,
+}
+
 struct OutputStage {
     strip: MixStrip,
     delay: StereoDelay,
     chorus: Option<DimensionChorus>,
     reverb: Option<SkyReverb>,
     rack: Option<EffectRack>,
+    tail: Option<EffectRack>,
+    graph_transition: Option<GraphTransition>,
+    last_frame: StereoFrame,
+    sample_rate: u32,
     instrument_gain: LinearGain,
     parameters: OutputParameters,
 }
@@ -708,7 +898,7 @@ impl OutputStage {
     fn new(
         rate: u32,
         parameters: OutputParameters,
-        sound: SoundOptions<'_>,
+        sound: SoundOptions,
     ) -> Result<Self, Box<dyn Error>> {
         let strip = MixStrip::new(rate, parameters.mix)
             .ok_or("pan must be between -1 and 1 and mix gain between -60 and 12 dB")?;
@@ -736,7 +926,11 @@ impl OutputStage {
                     SkyReverb::new(rate, mix, 2.2).ok_or("reverb mix must be between 0 and 1")
                 })
                 .transpose()?,
-            rack: sound.graph.map(|graph| graph.prepare(rate)).transpose()?,
+            rack: None,
+            tail: None,
+            graph_transition: None,
+            last_frame: [0.0; 2],
+            sample_rate: rate,
             instrument_gain: LinearGain::new(rate),
             parameters,
         })
@@ -763,6 +957,9 @@ impl OutputStage {
     fn apply_control(&mut self, number: u8, value: ControlValue) {
         if let Some(rack) = &mut self.rack {
             rack.apply_control(number, value);
+        }
+        if matches!(number, 20..=31 | 85..=87 | 102..=111) {
+            return;
         }
         let unit = value.unit();
         let mut parameters = self.parameters;
@@ -813,9 +1010,39 @@ impl OutputStage {
         if let Some(rack) = &mut self.rack {
             rack.process(stereo);
         }
+        if let Some(tail) = &mut self.tail {
+            tail.mix_tail(stereo, self.sample_rate);
+        }
+        if let (Some(first), Some(transition)) = (stereo.first(), &mut self.graph_transition) {
+            if transition.starting {
+                transition.correction =
+                    std::array::from_fn(|ch| transition.previous[ch] - first[ch]);
+                transition.starting = false;
+            }
+            let fade = self.sample_rate.div_ceil(200) as f32;
+            let count = stereo.len().min(transition.remaining as usize);
+            for frame in &mut stereo[..count] {
+                let scale = transition.remaining as f32 / fade;
+                for (sample, correction) in frame.iter_mut().zip(transition.correction) {
+                    *sample += scale * correction;
+                }
+                transition.remaining -= 1;
+            }
+            if transition.remaining == 0 {
+                self.graph_transition = None;
+            }
+        }
+        if let (Some(last), Some(_)) = (stereo.last(), &self.rack) {
+            self.last_frame = *last;
+        }
     }
 
     fn reset(&mut self) {
+        self.graph_transition = None;
+        self.last_frame = [0.0; 2];
+        if let Some(tail) = &mut self.tail {
+            tail.stop_tail();
+        }
         self.delay.clear();
         if let Some(chorus) = &mut self.chorus {
             chorus.reset();
@@ -880,12 +1107,14 @@ fn play(source: MidiSource, device: &str, options: Options<'_>) -> Result<(), Bo
         output: output.apply(patch.output),
         ..patch
     };
-    let graph = effect_graph.map(EffectGraph::load).transpose()?;
-    let sound = SoundOptions {
-        graph: graph.as_ref(),
-        ..sound
-    };
+    let prepared_graph = effect_graph
+        .map(|path| GraphLoader::start(path, settings.rate, &addresses))
+        .transpose()?;
     let (mut renderer, sender) = Renderer::build(settings.rate, &addresses, patch, sound)?;
+    if let Some((loader, mut initial)) = prepared_graph {
+        renderer.install_graphs(&mut initial);
+        renderer.graph_loader = Some(loader);
+    }
     renderer.programs = program_bank.map(LiveProgramBanks::start).transpose()?;
     let mut publisher = if enable_monitor {
         let preset_name = preset_path
@@ -1147,7 +1376,7 @@ struct Options<'a> {
     ump_group: Option<u8>,
     ump_routes: Vec<RouteAddress>,
     output: OutputOverrides,
-    sound: SoundOptions<'a>,
+    sound: SoundOptions,
 }
 
 fn parse_options(args: &[String], simulation: bool) -> Result<Options<'_>, Box<dyn Error>> {

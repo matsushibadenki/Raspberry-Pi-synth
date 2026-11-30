@@ -5,9 +5,10 @@ use std::time::{Duration, Instant};
 use raspberry_pi_synth::ump::RouteAddress;
 use raspberry_pi_synth::{
     Parameters,
+    effects::EffectStatus,
     preset::{OutputParameters, ProgramAddress},
 };
-use rtrb::{Consumer, Producer, RingBuffer};
+use rtrb::{Consumer, Producer, PushError, RingBuffer};
 use serde::Serialize;
 use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
 
@@ -42,35 +43,17 @@ pub struct RouteStatus {
     pub active_voices: usize,
     pub bank_number: Option<u16>,
     pub program_number: Option<u8>,
+    pub effects: Option<EffectStatus>,
 }
 
-#[derive(Clone, Copy)]
-pub struct RouteStatuses {
-    rows: [RouteStatus; RouteAddress::COUNT],
-    len: usize,
-}
+struct RouteStatuses(Vec<RouteStatus>);
 
 impl Default for RouteStatuses {
     fn default() -> Self {
-        Self {
-            rows: [RouteStatus::default(); RouteAddress::COUNT],
-            len: 0,
-        }
+        Self(Vec::with_capacity(RouteAddress::COUNT))
     }
 }
 
-impl RouteStatuses {
-    pub fn push(&mut self, status: RouteStatus) {
-        self.rows[self.len] = status;
-        self.len += 1;
-    }
-
-    fn as_slice(&self) -> &[RouteStatus] {
-        &self.rows[..self.len]
-    }
-}
-
-#[derive(Clone, Copy)]
 struct Snapshot {
     captured_at: Instant,
     sequence: u64,
@@ -97,6 +80,8 @@ struct SnapshotResponse<'a> {
 
 pub struct Publisher {
     slot: Producer<Snapshot>,
+    recycled: Consumer<RouteStatuses>,
+    available: Option<RouteStatuses>,
     last_attempt: Option<Instant>,
     sequence: u64,
 }
@@ -107,13 +92,9 @@ impl Publisher {
     pub fn publish(
         &mut self,
         now: Instant,
-        capture: impl FnOnce() -> (
-            Status,
-            Parameters,
-            OutputParameters,
-            Option<ProgramAddress>,
-            RouteStatuses,
-        ),
+        capture: impl FnOnce(
+            &mut Vec<RouteStatus>,
+        ) -> (Status, Parameters, OutputParameters, Option<ProgramAddress>),
     ) {
         if self
             .last_attempt
@@ -122,22 +103,26 @@ impl Publisher {
             return;
         }
         self.last_attempt = Some(now);
-        let (status, parameters, output, active_program, routes) = capture();
+        if self.slot.is_full() {
+            return;
+        }
+        let Some(mut routes) = self.available.take().or_else(|| self.recycled.pop().ok()) else {
+            return;
+        };
+        routes.0.clear();
+        let (status, parameters, output, active_program) = capture(&mut routes.0);
         let sequence = self.sequence + 1;
-        if self
-            .slot
-            .push(Snapshot {
-                captured_at: now,
-                sequence,
-                status,
-                parameters,
-                output,
-                active_program,
-                routes,
-            })
-            .is_ok()
-        {
-            self.sequence = sequence;
+        match self.slot.push(Snapshot {
+            captured_at: now,
+            sequence,
+            status,
+            parameters,
+            output,
+            active_program,
+            routes,
+        }) {
+            Ok(()) => self.sequence = sequence,
+            Err(PushError::Full(snapshot)) => self.available = Some(snapshot.routes),
         }
     }
 }
@@ -159,13 +144,17 @@ fn start_on(port: u16, preset_name: Option<String>) -> io::Result<(SocketAddrV4,
     let instance_id = format!("{:032x}", u128::from_be_bytes(random));
     let server = Server::from_listener(listener, None).map_err(io::Error::other)?;
     let (slot, consumer) = RingBuffer::new(1);
+    let (mut recycle, recycled) = RingBuffer::new(1);
+    let _ = recycle.push(RouteStatuses::default());
     std::thread::Builder::new()
         .name("synth-monitor".into())
-        .spawn(move || serve(server, consumer, instance_id, preset_name))?;
+        .spawn(move || serve(server, consumer, recycle, instance_id, preset_name))?;
     Ok((
         address,
         Publisher {
             slot,
+            recycled,
+            available: Some(RouteStatuses::default()),
             last_attempt: None,
             sequence: 0,
         },
@@ -175,6 +164,7 @@ fn start_on(port: u16, preset_name: Option<String>) -> io::Result<(SocketAddrV4,
 fn serve(
     server: Server,
     mut slot: Consumer<Snapshot>,
+    mut recycle: Producer<RouteStatuses>,
     instance_id: String,
     preset_name: Option<String>,
 ) {
@@ -188,17 +178,24 @@ fn serve(
             }
         };
         if let Ok(snapshot) = slot.pop() {
-            latest = Some(snapshot);
+            if let Some(previous) = latest.replace(snapshot) {
+                let _ = recycle.push(previous.routes);
+            }
         }
         if let Some(request) = request {
-            respond(request, latest, &instance_id, preset_name.as_deref());
+            respond(
+                request,
+                latest.as_ref(),
+                &instance_id,
+                preset_name.as_deref(),
+            );
         }
     }
 }
 
 fn respond(
     request: Request,
-    latest: Option<Snapshot>,
+    latest: Option<&Snapshot>,
     instance_id: &str,
     preset_name: Option<&str>,
 ) {
@@ -247,7 +244,7 @@ fn respond(
                 bank_number: snapshot.active_program.map(|address| address.bank),
                 program_number: snapshot.active_program.map(|address| address.program),
                 preset_name: program_name.as_deref().or(preset_name),
-                routes: snapshot.routes.as_slice(),
+                routes: &snapshot.routes.0,
             };
             match serde_json::to_string(&payload) {
                 Ok(json) => (200, json),
@@ -332,13 +329,12 @@ mod tests {
             pcm_format: None,
         };
         let start = Instant::now();
-        publisher.publish(start - Duration::from_secs(4), || {
+        publisher.publish(start - Duration::from_secs(4), |_| {
             (
                 status,
                 Parameters::default(),
                 OutputParameters::default(),
                 None,
-                RouteStatuses::default(),
             )
         });
         let (code, _, body) = get();
@@ -355,16 +351,10 @@ mod tests {
             gain_db: -12.0,
             ..Parameters::default()
         };
-        publisher.publish(start, || {
-            (
-                status,
-                parameters,
-                OutputParameters::default(),
-                None,
-                RouteStatuses::default(),
-            )
+        publisher.publish(start, |_| {
+            (status, parameters, OutputParameters::default(), None)
         });
-        publisher.publish(start + Duration::from_millis(1), || {
+        publisher.publish(start + Duration::from_millis(1), |_| {
             panic!("published faster than 1 Hz")
         });
         let (code, headers, body) = get();

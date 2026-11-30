@@ -28,7 +28,16 @@
 | 🟢 [Done] | 17. MIDI 2.0 の第4段階 | `--list-devices` に UMP エンドポイント、対応プロトコル、Function Block、有効なグループを表示する。演奏中の UMP 再接続は MIDI ワーカーで行う。 |
 | 🟢 [Done] | 18. 音源・エフェクトの移植 | Piano F1、Spectral、Strings の DSP と、Synth を参考にしたアナログ音源・コーラス・FDN リバーブを ALSA 経路に接続する。 [起動方法](instruments.md) |
 | ⭕️ [Pending] | 移植音源の実機検証 | Pi 5 で音色を比較し、48 kHz と384 kHz の発音数、xrun、CPU 負荷を測定する。 |
-| 🔴 [Later] | Synth の追加機能 | リングモジュレーター、ルーパー、追加ディレイモード、エフェクトのパッチグラフを移植する。 |
+| 🟢 [Done] | 19. Synth のエフェクトとパッチグラフ | リング変調、ルーパー、追加ディレイと、起動時に検証・準備するパッチグラフを384 kHz対応の ALSA 経路に接続する。 [使用方法](effects-graph.md) |
+| 🟢 [Done] | 20. エフェクトグラフの演奏中切り替え | 別スレッドで新しいグラフを準備し、成功時のみ PCM ブロック境界で全ルートを切り替える。 [使用方法](effects-graph.md) |
+| 🟢 [Done] | 21. エフェクト状態と余韻の引き継ぎ | 同じ設定・上流経路のノードは履歴と録音ループを保持する。外したエフェクトの余韻を最大4秒で処理する。 |
+| 🟢 [Done] | 22. エフェクトのパラメーター再読み込み | 同じ配線・モードの状態を維持し、ディレイ時間はクロスフェード、ゲインとミックスは平滑化して変更する。 |
+| 🟢 [Done] | 23. エフェクトの演奏中 MIDI CC 操作 | ルートごとに時間・ゲイン・ミックスを既存の履歴を維持して調整する。 [CC 対応表](effects-graph.md#演奏中の-midi-cc--live-midi-cc--实时-midi-cc) |
+| 🟢 [Done] | 24. エフェクトの演奏中設定を保存 | CC112 で対象ルートの設定を取り出し、別スレッドでグラフ JSON に保存して次回起動時に復元する。 |
+| 🟢 [Done] | 25. エフェクトプリセット | ルート別に CC113 で保存し、事前に読み込んだ値を Program Change で既存 DSP 状態に適用する。 |
+| 🟢 [Done] | 26. エフェクト専用プリセット選択 | CC114〜116 でルート別にエフェクトのみを呼び出し、音色と DSP 履歴を維持する。 |
+| 🟢 [Done] | 27. エフェクトの外部モニター | 既存 API にルート別の適用済みプリセットとノードごとの時間・ゲイン・ミックスを追加する。 |
+| ⭕️ [Pending] | グラフの実機検証 | Pi 5 で重ね録りと並列エフェクトを動かし、48／384 kHz の CPU 負荷・xrun・MIDI 遅延を測定する。 |
 | ⭕️ [Pending] | 実機での動作と性能 | 48 kHz を基準に、384 kHz 対応 USB DAC の `hw:` 出力で実効レート・形式を確認する。各レートで8音＋連続 CC＋監視を30分間動かし、xrun 0 件と発音遅延 p95 ≤ 20 ms を目標にする。384 kHz の初期周期は1024フレーム。必要に応じて2048で再測定する。USB の再接続、SSH のアクセス制限、温度、CPU 負荷も確認する。 |
 | 🔴 [Later] | MIDI 2.0 | MIDI 2.0 の機器間の相互運用性を拡張する。 [MIDI Association UMP](https://midi.org/universal-midi-packet-ump-and-midi-2-0-protocol-specification) |
 | 🔴 [Later] | 操作・出力の拡張 | 物理ノブ、小型表示器、I²S DAC、エフェクト。画面を追加する場合は英語・日本語・简体中文に対応する。 |
@@ -68,7 +77,16 @@
 | 🟢 [Done] | 17. MIDI 2.0 phase 4 | Lists UMP endpoints, supported protocols, Function Blocks, and active groups with `--list-devices`. The MIDI worker handles UMP reconnection during playback. |
 | 🟢 [Done] | 18. Instrument and effect ports | Connect the Piano F1, Spectral, and Strings engines and the Synth-derived analog engine, chorus, and FDN reverb to ALSA. [Usage](instruments.md) |
 | ⭕️ [Pending] | Instrument validation on Pi 5 | Compare the sound and measure polyphony, xruns, and CPU load at 48 and 384 kHz. |
-| 🔴 [Later] | Additional Synth features | Port the ring modulator, looper, additional delay modes, and the effects patch graph. |
+| 🟢 [Done] | 19. Synth effects and patch graph | Connect ring modulation, the looper, additional delay modes and the startup-compiled patch graph to the 384 kHz ALSA path. [Usage](effects-graph.md) |
+| 🟢 [Done] | 20. Live effects graph reload | Prepare new graphs on a worker and switch all routes at a PCM block boundary after successful preparation. [Usage](effects-graph.md) |
+| 🟢 [Done] | 21. Effects state and tail carryover | Keep history and recorded loops for nodes with matching settings and upstream paths. Render removed effects’ tails for up to four seconds. |
+| 🟢 [Done] | 22. Effects parameter reload | Retain state when wiring and modes match, crossfade delay changes, and smooth gain and mix changes. |
+| 🟢 [Done] | 23. Live effects MIDI CC | Change time, gain, and mix per route while retaining existing history. [CC mapping](effects-graph.md) |
+| 🟢 [Done] | 24. Save live effects controls | Use CC112 to snapshot the receiving route and save to graph JSON on a worker for restoration on startup. |
+| 🟢 [Done] | 25. Effect programs | Save by route with CC113 and apply preloaded settings to existing DSP state on Program Change. |
+| 🟢 [Done] | 26. Effect-only preset recall | Recall effects per route via CC114–116 while keeping the instrument patch and DSP history. |
+| 🟢 [Done] | 27. Remote effects monitoring | Add each route’s recalled effect preset and node time, gain, and mix targets to the existing API. |
+| ⭕️ [Pending] | Graph validation on Pi 5 | Measure CPU load, xruns, and MIDI latency at 48 and 384 kHz with overdubbing and parallel effects. |
 | ⭕️ [Pending] | Hardware and performance | Use 48 kHz as a baseline and verify the applied rate and format via `hw:` on a 384 kHz USB DAC. Test both rates for 30 minutes with eight voices, continuous CC, and monitoring. Target zero xruns and p95 note latency ≤ 20 ms. Start at 1024 frames at 384 kHz and retest at 2048 if needed. Verify USB reconnection and SSH access restrictions, and record CPU load and temperature. |
 | 🔴 [Later] | MIDI 2.0 | Extend MIDI 2.0 interoperability across devices. [MIDI Association UMP](https://midi.org/universal-midi-packet-ump-and-midi-2-0-protocol-specification) |
 | 🔴 [Later] | Controls and output options | Physical controls, compact display, I²S DAC, and effects. Support English, Japanese, and Simplified Chinese if a UI is added. |
@@ -108,7 +126,16 @@
 | 🟢 [Done] | 17. MIDI 2.0 第四阶段 | 使用 `--list-devices` 查看 UMP 端点、支持的协议、功能块和有效组。播放期间由 MIDI 工作线程负责 UMP 重连。 |
 | 🟢 [Done] | 18. 移植音源与效果 | 将 Piano F1、Spectral、Strings 音源，以及参考 Synth 的模拟音源、合唱和 FDN 混响接入 ALSA。 [使用说明](instruments.md) |
 | ⭕️ [Pending] | 在 Pi 5 上验证音源 | 对比音色并测量 48 kHz 与 384 kHz 下的复音数、xrun 和 CPU 负荷。 |
-| 🔴 [Later] | Synth 的附加功能 | 移植环形调制器、循环录音器、其他延迟模式和效果连接图。 |
+| 🟢 [Done] | 19. Synth 效果与连接图 | 将环形调制、循环录音、更多延迟模式及启动时编译的连接图接入 384 kHz ALSA 路径。 [使用说明](effects-graph.md) |
+| 🟢 [Done] | 20. 实时重载效果连接图 | 在工作线程准备新图，成功后在 PCM 块边界切换所有路由。 [使用说明](effects-graph.md) |
+| 🟢 [Done] | 21. 效果状态与余音延续 | 保留参数和上游路径相同节点的历史及录音循环。移除效果的余音最多处理 4 秒。 |
+| 🟢 [Done] | 22. 效果参数重载 | 连线和模式相同时保留状态，交叉淡化延迟时间变更并平滑调整增益和干湿比。 |
+| 🟢 [Done] | 23. 效果实时 MIDI CC | 按路由调整时间、增益和干湿比，同时保留现有历史。 [CC 对照表](effects-graph.md) |
+| 🟢 [Done] | 24. 保存效果实时参数 | 使用 CC112 获取接收路由的参数，在工作线程写入连接图 JSON 并在启动时恢复。 |
+| 🟢 [Done] | 25. 效果预设 | 通过 CC113 按路由保存，在 Program Change 时将预加载参数应用到现有 DSP 状态。 |
+| 🟢 [Done] | 26. 仅调用效果预设 | 通过 CC114 至 CC116 按路由独立调用效果，保留乐器音色和 DSP 历史。 |
+| 🟢 [Done] | 27. 远程效果监控 | 在现有 API 中返回各路由已调用的效果预设以及节点的时间、增益和干湿比目标。 |
+| ⭕️ [Pending] | 在 Pi 5 上验证连接图 | 在叠录和并行效果下测量 48 与 384 kHz 的 CPU 负荷、xrun 和 MIDI 延迟。 |
 | ⭕️ [Pending] | 实机与性能 | 以 48 kHz 为基准，在支持 384 kHz 的 USB DAC 上通过 `hw:` 确认实际采样率和格式。两个采样率下均以 8 音、连续 CC 和监控运行 30 分钟，目标为零次 xrun、起音延迟 p95 ≤ 20 ms。384 kHz 从 1024 帧开始，必要时用 2048 帧复测。验证 USB 重连及 SSH 访问限制，并记录 CPU 负载和温度。 |
 | 🔴 [Later] | MIDI 2.0 | 扩展 MIDI 2.0 设备间的互操作性。 [MIDI Association UMP](https://midi.org/universal-midi-packet-ump-and-midi-2-0-protocol-specification) |
 | 🔴 [Later] | 操作与输出扩展 | 实体旋钮、小型显示屏、I²S DAC 和效果器。若添加界面，支持英语、日语与简体中文。 |

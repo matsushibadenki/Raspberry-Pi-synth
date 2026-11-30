@@ -65,6 +65,14 @@ impl ControlValue {
         }
     }
 
+    /// Reads a discrete 7-bit selector from either controller format.
+    pub fn selector(self) -> u8 {
+        match self {
+            Self::Midi1(value) => value.min(127),
+            Self::Midi2(value) => (value >> 25) as u8,
+        }
+    }
+
     pub fn is_on(self) -> bool {
         match self {
             Self::Midi1(value) => value >= 64,

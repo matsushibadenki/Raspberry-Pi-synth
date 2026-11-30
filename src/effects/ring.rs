@@ -1,6 +1,6 @@
 //! Polyphase oversampled ring modulator, adapted from Synth's RING / 102.
 
-use crate::audio::StereoFrame;
+use crate::{audio::StereoFrame, ramp::Ramp};
 use std::f64::consts::TAU;
 
 pub(super) struct Ring {
@@ -13,13 +13,14 @@ pub(super) struct Ring {
     carrier: f64,
     lfo: f64,
     rate: f64,
-    frequency: f64,
-    lfo_step: f64,
-    amount: f64,
+    frequency: Ramp,
+    lfo_step: Ramp,
+    amount: Ramp,
     triangle: bool,
-    drive: f32,
-    normalization: f32,
-    mix: f32,
+    drive: Ramp,
+    normalization: Ramp,
+    mix: Ramp,
+    smoothing: u32,
 }
 
 impl Ring {
@@ -58,13 +59,33 @@ impl Ring {
             carrier: 0.0,
             lfo: 0.0,
             rate: rate.into(),
-            frequency: min * (max / min).powf(freq.into()),
-            lfo_step: 0.1 * 250_f64.powf(lfo.into()) / f64::from(rate),
-            amount: 2.0 * f64::from(amount),
+            frequency: Ramp::new(min * (max / min).powf(freq.into())),
+            lfo_step: Ramp::new(0.1 * 250_f64.powf(lfo.into()) / f64::from(rate)),
+            amount: Ramp::new(2.0 * f64::from(amount)),
             triangle: mode % 2 != 0,
-            drive,
-            normalization: drive.tanh().recip(),
-            mix,
+            drive: Ramp::new(drive.into()),
+            normalization: Ramp::new(drive.tanh().recip().into()),
+            mix: Ramp::new(mix.into()),
+            smoothing: rate.div_ceil(100),
+        }
+    }
+
+    pub(super) fn set_mix(&mut self, unit: f64) {
+        self.mix.set(unit, self.smoothing);
+    }
+
+    pub(super) fn retarget(&mut self, next: &Self, mix_changed: bool) {
+        if mix_changed {
+            self.set_mix(next.mix.target);
+        }
+        for (current, next) in [
+            (&mut self.frequency, next.frequency),
+            (&mut self.lfo_step, next.lfo_step),
+            (&mut self.amount, next.amount),
+            (&mut self.drive, next.drive),
+            (&mut self.normalization, next.normalization),
+        ] {
+            current.set(next.target, self.smoothing);
         }
     }
 
@@ -78,19 +99,28 @@ impl Ring {
     }
 
     pub(super) fn process(&mut self, frame: StereoFrame) -> StereoFrame {
-        if self.mix == 0.0 {
-            return frame;
-        }
-        self.lfo = (self.lfo + self.lfo_step).fract();
+        let mix = self.mix.tick() as f32;
+        let drive = self.drive.tick() as f32;
+        let normalization = self.normalization.tick() as f32;
+        self.lfo = (self.lfo + self.lfo_step.tick()).fract();
         let lfo = if self.triangle {
             1.0 - 4.0 * (self.lfo - 0.5).abs()
         } else {
             (TAU * self.lfo).sin()
         };
-        let hz = (self.frequency * (self.amount * lfo).exp2()).min(self.rate * 0.4);
+        let hz = (self.frequency.tick() * (self.amount.tick() * lfo).exp2()).min(self.rate * 0.4);
         let step = hz / (self.rate * self.factor as f64);
         self.cursor_in = (self.cursor_in + 1) & 31;
         self.input[self.cursor_in] = frame;
+        let dry = self.input[self.cursor_in.wrapping_sub(24) & 31];
+        if mix == 0.0 {
+            self.carrier = (self.carrier + step * self.factor as f64).fract();
+            for _ in 0..self.factor {
+                self.cursor_out = (self.cursor_out + 1) & 127;
+                self.output[self.cursor_out] = [0.0; 2];
+            }
+            return dry;
+        }
         let half = 12 * self.factor;
         for phase in 0..self.factor {
             let mut up = [0.0; 2];
@@ -101,9 +131,9 @@ impl Ring {
                 up[1] += tap * input[1];
             }
             self.carrier = (self.carrier + step).fract();
-            let carrier = (TAU * self.carrier).sin() as f32 * self.normalization;
+            let carrier = (TAU * self.carrier).sin() as f32 * normalization;
             self.cursor_out = (self.cursor_out + 1) & 127;
-            self.output[self.cursor_out] = up.map(|sample| (sample * self.drive).tanh() * carrier);
+            self.output[self.cursor_out] = up.map(|sample| (sample * drive).tanh() * carrier);
         }
 
         let grid = self.cursor_out.wrapping_sub(self.factor - 1);
@@ -115,7 +145,6 @@ impl Ring {
             wet[0] += self.taps[i] * (a[0] + b[0]);
             wet[1] += self.taps[i] * (a[1] + b[1]);
         }
-        let dry = self.input[self.cursor_in.wrapping_sub(24) & 31];
-        super::rack::blend(dry, wet, self.mix)
+        super::rack::blend(dry, wet, mix)
     }
 }

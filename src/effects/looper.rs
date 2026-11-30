@@ -12,14 +12,14 @@ enum State {
 }
 
 pub(super) struct Looper {
-    frames: Box<[StereoFrame]>,
+    frames: Vec<StereoFrame>,
     len: usize,
     position: f64,
     state: State,
     reverse: bool,
     half_speed: bool,
     rate: u32,
-    mix: f32,
+    mix: f64,
     wet: Ramp,
     seam: Ramp,
     last_wet: StereoFrame,
@@ -28,21 +28,51 @@ pub(super) struct Looper {
 }
 
 impl Looper {
-    pub(super) fn new(rate: u32, mix: f32, reverse: bool, half_speed: bool) -> Self {
-        Self {
-            frames: vec![[0.0; 2]; rate as usize * 12].into_boxed_slice(),
+    pub(super) fn new(
+        rate: u32,
+        mix: f32,
+        reverse: bool,
+        half_speed: bool,
+    ) -> std::io::Result<Self> {
+        Ok(Self {
+            frames: super::rack::buffer(rate as usize * 12)?,
             len: 0,
             position: 0.0,
             state: State::Empty,
             reverse,
             half_speed,
             rate,
-            mix,
+            mix: mix.into(),
             wet: Ramp::new(0.0),
             seam: Ramp::new(0.0),
             last_wet: [0.0; 2],
             seam_offset: [0.0; 2],
             wrapped: false,
+        })
+    }
+
+    pub(super) fn set_mix(&mut self, unit: f64) {
+        self.mix = unit;
+        if matches!(self.state, State::Play | State::Overdub) {
+            self.wet.set(unit, self.rate.div_ceil(100));
+        }
+    }
+
+    pub(super) fn retarget(
+        &mut self,
+        next: &Self,
+        mix_changed: bool,
+        reverse_changed: bool,
+        speed_changed: bool,
+    ) {
+        if mix_changed {
+            self.set_mix(next.mix);
+        }
+        if reverse_changed {
+            self.reverse = next.reverse;
+        }
+        if speed_changed {
+            self.half_speed = next.half_speed;
         }
     }
 
@@ -86,7 +116,7 @@ impl Looper {
             return;
         }
         self.state = State::Play;
-        self.wet.set(self.mix.into(), self.rate.div_ceil(200));
+        self.wet.set(self.mix, self.rate.div_ceil(200));
     }
 
     pub(super) fn process(&mut self, dry: StereoFrame) -> StereoFrame {

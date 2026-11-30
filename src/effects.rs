@@ -6,8 +6,9 @@ mod looper;
 mod rack;
 mod reverb;
 mod ring;
+mod tap_fade;
 pub use chorus::DimensionChorus;
-pub use rack::{EffectGraph, EffectRack};
+pub use rack::{EffectEdit, EffectEditError, EffectGraph, EffectRack, EffectStatus, GraphControls};
 pub use reverb::SkyReverb;
 
 use serde::{Deserialize, Serialize};

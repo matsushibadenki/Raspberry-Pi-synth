@@ -22,7 +22,7 @@ Pi 5 で実行し、MIDI ポート名と DAC 名を環境に合わせて変更�
 
 プリセットと Program Change は選択中の音源に設定を適用します。ピアノ・スペクトル・ストリングスで共通に反映されるのは音源ゲイン、パン、ミックスゲイン、ディレイです。音源の種類、コーラスとリバーブのミックス、音源固有の演奏 CC はプリセットに保存されません。ピアノは固定調律です。
 
-音源は ALSA の 44.1〜384 kHz 経路で動く構成です。Pi 5 実機での音色比較、384 kHz 時の発音数・xrun・CPU 負荷の測定は保留中です。Synth の残りのエフェクトモードとパッチグラフはロードマップに記載しています。
+音源は ALSA の 44.1〜384 kHz 経路で動く構成です。Pi 5 実機での音色比較、384 kHz 時の発音数・xrun・CPU 負荷の測定は保留中です。追加エフェクトとパッチグラフは `--effects-graph` で指定できます。 [使用方法](effects-graph.md)
 
 ## English
 
@@ -40,7 +40,7 @@ Run the example on the Pi 5 with your MIDI port and DAC names. The same options 
 
 Presets and Program Change apply to the selected instrument. Piano, spectral, and strings share instrument gain, pan, mix gain, and delay settings. Presets do not store instrument selection, chorus/reverb mix, or instrument-specific performance controls. Piano uses fixed tuning.
 
-The engines use the 44.1–384 kHz ALSA path. Listening comparisons and Pi 5 measurements for polyphony, xruns, and CPU load at 384 kHz are pending. The roadmap tracks the remaining Synth effect modes and patch graph.
+The engines use the 44.1–384 kHz ALSA path. Listening comparisons and Pi 5 measurements for polyphony, xruns, and CPU load at 384 kHz are pending. Use `--effects-graph` for additional Synth effects and patch routing. [Usage](effects-graph.md)
 
 ## 简体中文
 
@@ -58,6 +58,6 @@ The engines use the 44.1–384 kHz ALSA path. Listening comparisons and Pi 5 mea
 
 预设和 Program Change 应用于当前选定的音源。钢琴、频谱和弦乐共用音源增益、声像、混音增益和延迟设置。预设不会保存音源选择、合唱与混响比例或各音源特有的演奏控制。钢琴使用固定调律。
 
-音源使用 44.1–384 kHz ALSA 路径。音色对比以及 Pi 5 上 384 kHz 的复音数、xrun 和 CPU 负荷仍待验证。其余 Synth 效果模式和效果连接图已列入路线图。
+音源使用 44.1–384 kHz ALSA 路径。音色对比以及 Pi 5 上 384 kHz 的复音数、xrun 和 CPU 负荷仍待验证。使用 `--effects-graph` 加载更多 Synth 效果及连接图。 [使用说明](effects-graph.md)
 
 [Piano F1 MIT license](../engines/piano/LICENSE) · [Roadmap](roadmap.md)
