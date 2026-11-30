@@ -189,3 +189,145 @@ curl -fsS http://127.0.0.1:8765/api/v1/snapshot | jq '.routes[] | {group, channe
 - 日本語 — `routes[].effects` はグラフ未使用時に `null` です。`bank_number` と `program_number` はそのルートで最後に適用できたエフェクトプリセットを示し、未選択なら `null` です。空きスロットの指定では変わりません。配線・モードの変更やスロット削除で選択を解除します。`nodes` の `kind` と `mode` は上の対応表と同じです。`delay_time_ms` は Sky の場合はプリディレイ、コーラスの場合は変調の中心時間です。`gain` とミキサーの `input_a_gain`／`input_b_gain` は倍率、`mix` は 0〜1 です。そのノードで使わない項目は `null` です。値は CC やプリセットで指定した目標値を、従来どおり最大毎秒1回のスナップショットで返します。
 - English — `routes[].effects` is `null` when the route has no graph. Its bank and program identify the last successfully recalled effect preset, or are `null` before selection. Empty slots leave that selection in place. Wiring or mode changes and slot removal clear it. Node `kind` and `mode` match the table above. `delay_time_ms` is the pre-delay for Sky and the center delay for chorus modes. Gains are linear multipliers and `mix` ranges from 0 to 1. Inapplicable fields are `null`. The existing snapshot rate of at most once per second reports effective CC and preset targets.
 - 简体中文 — 未启用连接图时，`routes[].effects` 为 `null`。库号与程序号表示该路由最近一次成功调用的效果预设，尚未选择时为 `null`。选择空槽不改变该记录。连线或模式变更以及槽位删除会清除选择。节点的 `kind` 与 `mode` 对应上表。`delay_time_ms` 对 Sky 表示预延迟，对合唱模式表示中心延迟。增益为线性倍率，`mix` 范围为 0 至 1。不适用的字段为 `null`。沿用现有的每秒最多一次快照，返回生效的 CC 与预设目标值。
+
+### 外部からの操作 / Remote effects control / 远程效果控制
+
+`--monitor` と `--effects-graph` を指定して起動し、既存の SSH トンネル経由で `POST /api/v1/effects` を呼び出します。グループは0–15、チャンネルは1–16です。リクエストごとに `program`、`edit`、`save`、`delete`、`copy`、`move`、`rename` のいずれか一つ指定します。
+
+Start with `--monitor` and `--effects-graph`, then use `POST /api/v1/effects` through the existing SSH tunnel. Groups are 0–15 and channels are 1–16. Include exactly one of `program`, `edit`, `save`, `delete`, `copy`, `move`, or `rename` in each request.
+
+使用 `--monitor` 与 `--effects-graph` 启动，然后通过现有 SSH 隧道调用 `POST /api/v1/effects`。组编号为 0–15，通道为 1–16。每个请求指定 `program`、`edit`、`save`、`delete`、`copy`、`move` 或 `rename` 之一。
+
+```sh
+# Recall effect bank 0, program 5 on group 0, channel 1.
+curl -fsS --json '{"group":0,"channel":1,"program":{"bank_number":0,"program_number":5}}' \
+  http://127.0.0.1:8765/api/v1/effects
+
+# Change node 3 (Time) on that route.
+curl -fsS --json '{"group":0,"channel":1,"edit":{"kind":3,"delay_time_ms":320,"gain":0.85,"mix":0.30}}' \
+  http://127.0.0.1:8765/api/v1/effects
+```
+
+`edit.kind` は既存のノード番号です。変更する項目だけを送信します。時間は ms、ゲインは0–2倍、ミックスは0–1です。ミキサーは `input_a_gain`／`input_b_gain` を0–1倍で指定します。成功時は音声処理への適用を確認して `200` を返します。対象がなければ `404`、モードで使用できない値なら `422`、音声処理が応答できない場合は `503` です。タイムアウト後はスナップショットで状態を確認できます。
+
+`edit.kind` is the existing node number. Send only the fields to change. Time is in milliseconds, gain is 0–2×, and mix is 0–1. For the mixer, set `input_a_gain` or `input_b_gain` from 0–1×. A `200` confirms the audio side applied the request. Absent targets return `404`, mode-specific invalid values return `422`, and unavailable or timed-out processing returns `503`. Check the snapshot after a timeout.
+
+`edit.kind` 为现有节点编号。仅发送要更改的字段。时间单位为毫秒，增益为 0–2 倍，干湿比为 0–1。混音器使用 `input_a_gain` 或 `input_b_gain`，范围为 0–1 倍。音频处理侧确认应用后返回 `200`。目标不存在返回 `404`，在当前模式下无效返回 `422`，处理不可用或超时返回 `503`。超时后可查看快照确认状态。
+
+変更は演奏中の状態に反映されます。音色、ディレイ・残響の履歴、録音済みループと再生位置を保持し、パラメーターは既存のクロスフェードと平滑化を使います。
+
+Edits apply to live state. The instrument patch, delay and reverb history, and recorded loops and their playback positions are retained. Changes use the existing crossfades and smoothing.
+
+修改在演奏状态中生效。乐器音色、延迟与混响历史、已录循环和播放位置均保持。参数变化沿用现有的交叉淡化和平滑处理。
+
+#### プリセットの保存 / Save an effect preset / 保存效果预设
+
+```sh
+curl -fsS --json '{"group":0,"channel":1,"save":{"bank_number":0,"program_number":5}}'   http://127.0.0.1:8765/api/v1/effects
+```
+
+対象ルートの現在の設定を、`--effects-graph` の JSON に指定番号で保存します。同じスロットがあれば上書きします。バンクは0〜16383、プログラムは0〜127です。`200 {"saved":true}` は、別スレッドでの保存と演奏中の登録が完了したことを示します。その後、同じ API の `program` や MIDI で呼び出せます。保存操作で現在のプリセット選択や DSP 履歴は変わりません。
+
+The request saves the route’s current settings to the specified slot in the `--effects-graph` JSON, replacing an existing slot at that address. Banks are 0–16383 and programs are 0–127. `200 {"saved":true}` confirms both the worker write and live registration. The slot can then be recalled via the `program` request or MIDI. Saving leaves the current selection and DSP history in place.
+
+请求将该路由当前参数保存到 `--effects-graph` JSON 的指定槽位；已有槽位会被覆盖。库号为 0–16383，程序号为 0–127。`200 {"saved":true}` 表示工作线程已写入且播放侧已登记。随后可通过 `program` 请求或 MIDI 调用。保存时保持当前选择及 DSP 历史。
+
+書き込み失敗は `500`、グラフ切り替えで演奏中の登録を確認できない場合は `409` です。待機は最大2秒で、`503` のタイムアウト後に受理済みの保存が完了する場合があります。
+
+A write failure returns `500`. A graph replacement that prevents confirmation of live registration returns `409`. The response waits up to two seconds. A save already accepted by the worker can finish after a `503` timeout.
+
+写入失败返回 `500`。连接图替换导致无法确认实时登记时返回 `409`。响应最多等待两秒。已受理的保存可能在 `503` 超时后完成。
+
+#### 保存済みプリセットの一覧 / List saved effect presets / 列出已保存效果预设
+
+```sh
+curl -fsS 'http://127.0.0.1:8765/api/v1/effects/programs?group=0&channel=1'
+```
+
+既存の SSH トンネル経由でアクセスします。グループは0〜15、チャンネルは1〜16です。`programs` はバンク・プログラム番号順で、各項目に `bank_number`、`program_number`、`nodes` が入ります。ノードの項目と単位はスナップショットと同じで、プリセットに省略された値には呼び出し時と同じ既定値を使います。登録がなければ空配列、未設定のルートまたはグラフは `404` です。一覧は起動時、保存成功時、再読み込み成功時に更新されます。
+
+Use the existing SSH tunnel. Groups are 0–15 and channels are 1–16. The `programs` array is sorted by bank and program number. Each entry includes `bank_number`, `program_number`, and `nodes`. Node fields and units match the snapshot. Omitted preset values use the same defaults as recall. Configured routes with no presets return an empty array. An unconfigured route or missing graph returns `404`. The catalog refreshes at startup and after successful saves and reloads.
+
+通过现有 SSH 隧道访问。组编号为 0–15，通道编号为 1–16。`programs` 按库号和程序号排序，每项包含 `bank_number`、`program_number` 和 `nodes`。节点字段与单位沿用快照格式，预设中省略的参数使用与调用时相同的默认值。已配置路由没有预设时返回空数组，路由未配置或没有效果图时返回 `404`。列表在启动、保存成功和重载成功后更新。
+
+#### プリセットの削除 / Delete an effect preset / 删除效果预设
+
+```sh
+curl -fsS --json '{"group":0,"channel":1,"delete":{"bank_number":0,"program_number":5}}'   http://127.0.0.1:8765/api/v1/effects
+```
+
+`200 {"deleted":true}` は JSON、一覧、演奏中の呼び出し用登録の更新完了を示します。指定スロットがなければ `404` です。現在適用中のスロットを削除した場合はスナップショットのエフェクトバンク・番号が `null` になります。音色、エフェクト設定、DSP 履歴、録音済みループは維持します。タイムアウト後は一覧で削除結果を確認できます。
+
+`200 {"deleted":true}` confirms the JSON, catalog, and live recall table were updated. An absent slot returns `404`. Deleting the active slot clears its effect bank and program metadata in the snapshot. The instrument patch, effect settings, DSP history, and recorded loops are retained. After a timeout, check the catalog for the result.
+
+`200 {"deleted":true}` 表示 JSON、列表及实时调用表均已更新。槽位不存在时返回 `404`。删除当前生效的槽位后，快照中的效果库号和程序号变为 `null`。乐器音色、效果设置、DSP 历史及已录循环均保持。超时后可查看列表确认结果。
+
+#### プリセットのコピー・移動 / Copy or move an effect preset / 复制或移动效果预设
+
+```sh
+curl -fsS --json '{
+  "group": 0,
+  "channel": 1,
+  "copy": {
+    "source": {"bank_number": 0, "program_number": 5},
+    "destination": {"group": 1, "channel": 2, "bank_number": 3, "program_number": 7}
+  }
+}' http://127.0.0.1:8765/api/v1/effects
+```
+
+移動する場合は `copy` を `move` に変更します。トップレベルのグループ・チャンネルはコピー元です。コピー元とコピー先は起動時に構成されたルートを指定します。同じルート内の別スロットも指定できます。コピー先が使用済みなら `409`、コピー元が存在しなければ `404` です。成功時は `200 {"copied":true}` または `200 {"moved":true}` が返り、再起動せずに一覧と呼び出し用登録に反映されます。
+
+Use `move` instead of `copy` to remove the source in the same update. The top-level group and channel identify the source. Both routes must be configured, and the destination may be a different slot on the same route. An occupied destination returns `409`. A missing source preset returns `404`. A `200 {"copied":true}` or `200 {"moved":true}` confirms the catalog and live recall table were updated.
+
+将 `copy` 改为 `move` 即可在同一次更新中移除源槽位。顶层的组和通道指向源路由。源和目标必须是已配置的路由，也可使用同一路由中的不同槽位。目标已占用返回 `409`，源预设不存在返回 `404`。`200 {"copied":true}` 或 `200 {"moved":true}` 表示列表及实时调用表已更新。
+
+操作は保存済みの設定を対象とし、演奏中の音色、エフェクト設定、残響、録音済みループを維持します。適用中のスロットを移動すると、コピー元ルートの選択番号が解除されます。タイムアウト後は一覧で結果を確認できます。
+
+These operations use the saved values. The instrument patch, live effect settings, tails, and recorded loops remain in place. Moving the active slot clears the source route’s selected slot metadata. Check the catalog after a timeout.
+
+操作以已保存参数为准。乐器音色、实时效果参数、残响与已录循环保持。移动当前生效的槽位会清除源路由的选择编号。超时后可查看列表确认结果。
+
+#### プリセットの名前 / Effect preset names / 效果预设名称
+
+```sh
+curl -fsS --json '{"group":0,"channel":1,"rename":{"bank_number":0,"program_number":5,"name":"Warm Echo"}}'   http://127.0.0.1:8765/api/v1/effects
+```
+
+`200 {"renamed":true}` が返ると、保存済み一覧の `programs[].name` と、対象が適用中の場合はスナップショットの `routes[].effects.name` に反映されます。未命名のプリセット名は `null` です。名前は UTF-8 で最大128バイトで、空白だけの名前と制御文字は使えません。存在しないルートやスロットは `404` です。名前は別スレッドが JSON に保存し、コピー・移動にも引き継がれます。
+
+A `200 {"renamed":true}` confirms the name is visible in `programs[].name` and, if that preset is active, in `routes[].effects.name`. Unnamed slots report `null`. Names may use up to 128 UTF-8 bytes. Blank names and control characters are rejected. A missing route or slot returns `404`. A worker writes names to JSON, and copies and moves carry the name with the preset.
+
+`200 {"renamed":true}` 表示名称已显示在列表的 `programs[].name` 中，若该预设正在生效，也会反映在快照的 `routes[].effects.name` 中。未命名槽位返回 `null`。名称最多 128 个 UTF-8 字节，禁止纯空白名称和控制字符。路由或槽位不存在时返回 `404`。名称由工作线程写入 JSON，并随预设一起复制或移动。
+
+#### プリセットの検索 / Filter effect presets / 筛选效果预设
+
+```sh
+curl -fsS -G 'http://127.0.0.1:8765/api/v1/effects/programs' \
+  --data 'group=0&channel=1&bank_number=0' \
+  --data-urlencode 'name=エコー'
+```
+
+既存の一覧 API に `name`、`bank_number`（0〜16383）、`program_number`（0〜127）を個別または組み合わせて指定できます。名前は大文字・小文字を区別しない部分一致で、番号は完全一致です。複数条件はすべて満たす必要があります。一致なしは空配列、不正な条件は `400` です。絞り込み後もバンク・プログラム番号順です。
+
+Use the existing list endpoint with any combination of `name`, `bank_number` (0–16383), and `program_number` (0–127). Names match by case-insensitive substring. Numeric filters match exactly. Entries must satisfy every supplied filter. No matches return an empty array, and invalid filters return `400`. Results remain sorted by bank and program number.
+
+在现有列表接口中可单独或组合使用 `name`、`bank_number`（0–16383）和 `program_number`（0–127）。名称按不区分大小写的子字符串匹配，编号精确匹配。结果必须满足所有已指定条件。无匹配时返回空数组，条件无效时返回 `400`。结果仍按库号和程序号排序。
+
+#### 並べ替えとページ指定 / Sort and page results / 排序与分页
+
+```sh
+curl -fsS -G 'http://127.0.0.1:8765/api/v1/effects/programs' \
+  --data 'group=0&channel=1&sort=name&order=asc&page=1&page_size=20'
+```
+
+`sort` は `name`、`bank_number`、`program_number`、`order` は `asc` または `desc` です。既定はバンク順の昇順です。名前は大文字・小文字を区別せず、未命名は末尾です。同値はバンク・プログラム番号の昇順で並びます。従来の条件で絞り込んだ後に並べ替え、ページを切り出します。
+
+`sort` accepts `name`, `bank_number`, or `program_number`. `order` accepts `asc` or `desc`. The default is ascending bank order. Name sorting ignores case and puts unnamed entries last. Ties use ascending bank and program numbers. Filtering precedes sorting and pagination.
+
+`sort` 可设为 `name`、`bank_number` 或 `program_number`，`order` 可设为 `asc` 或 `desc`。默认按库号升序。名称排序不区分大小写，未命名项排在最后。值相同时按库号和程序号升序排列。处理顺序为筛选、排序、分页。
+
+`page` は1始まり、`page_size` は1〜128です。いずれかを指定すると、省略した値にそれぞれ1と20を使い、応答に `pagination`（`page`、`page_size`、`total_items`、`total_pages`）が入ります。件数は絞り込み後の値です。範囲外のページは `programs: []` を返します。ページ指定を両方省略すると、従来どおり全件を返します。
+
+`page` starts at 1 and `page_size` accepts 1–128. Supplying either enables pagination, with defaults of 1 and 20 for omitted values. The response adds `pagination` with `page`, `page_size`, `total_items`, and `total_pages`. Counts are calculated after filtering. A page beyond the results returns `programs: []`. Omitting both parameters returns every match as before.
+
+`page` 从 1 开始，`page_size` 为 1–128。指定任一参数即启用分页，省略的值分别默认为 1 和 20。响应增加 `pagination`，包含 `page`、`page_size`、`total_items` 和 `total_pages`。计数以筛选结果为准。超出范围的页返回 `programs: []`。两项均省略时仍返回全部匹配项。

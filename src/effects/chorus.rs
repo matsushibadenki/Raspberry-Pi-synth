@@ -77,7 +77,7 @@ impl DimensionChorus {
         (base, width)
     }
 
-    fn time_range(studio: bool, cross: bool) -> (f64, f64) {
+    pub(super) fn time_range(studio: bool, cross: bool) -> (f64, f64) {
         if cross {
             (8.0, 18.0)
         } else if studio {

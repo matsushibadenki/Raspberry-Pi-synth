@@ -109,29 +109,210 @@ impl GraphControls {
             }
             routes.insert(key, serde_json::to_value(previous)?);
         }
-        let mut encoded = serde_json::to_vec_pretty(&json)?;
-        if encoded.len() as u64 >= MAX_DOCUMENT_BYTES {
-            encoded = serde_json::to_vec(&json)?;
+        write_graph(path, loaded, &json)
+    }
+}
+
+impl EffectGraph {
+    /// Update display metadata without changing the stored control values.
+    pub fn rename_program(
+        path: &Path,
+        address: RouteAddress,
+        program: ProgramAddress,
+        name: &str,
+        loaded: &[u8],
+    ) -> io::Result<Option<Vec<u8>>> {
+        if !Self::valid_program_name(name) {
+            return Err(invalid("invalid effect program name"));
         }
-        encoded.push(b'\n');
-        if encoded.len() as u64 > MAX_DOCUMENT_BYTES {
-            return Err(invalid("effect graph exceeds 64 KiB"));
+        let mut json: serde_json::Value = serde_json::from_slice(loaded)?;
+        let route = route_key(address);
+        let slot = program_key(program);
+        if json
+            .get("effectPrograms")
+            .and_then(|routes| routes.get(&route))
+            .and_then(|slots| slots.get(&slot))
+            .is_none()
+        {
+            return Ok(None);
         }
-        let directory = path
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        let mut temporary = tempfile::NamedTempFile::new_in(directory)?;
-        temporary.write_all(&encoded)?;
-        temporary.as_file().sync_all()?;
-        if EffectGraph::read(path)? != loaded {
-            return Err(io::Error::other(
-                "effect graph changed on disk; reload it before saving",
+        set_program_name(&mut json, route, slot, name)?;
+        write_graph(path, loaded, &json).map(Some)
+    }
+
+    pub fn valid_program_name(name: &str) -> bool {
+        !name.trim().is_empty() && name.len() <= 128 && !name.chars().any(char::is_control)
+    }
+
+    pub fn program_name(&self, route: RouteAddress, address: ProgramAddress) -> Option<&str> {
+        self.effect_program_names
+            .get(&route_key(route))?
+            .get(&program_key(address))
+            .map(String::as_str)
+    }
+
+    /// Copy a stored slot to a new address, optionally removing the source in the same write.
+    pub fn transfer_program(
+        path: &Path,
+        source: (RouteAddress, ProgramAddress),
+        destination: (RouteAddress, ProgramAddress),
+        moving: bool,
+        loaded: &[u8],
+    ) -> io::Result<Option<(Vec<u8>, GraphControls)>> {
+        let mut json: serde_json::Value = serde_json::from_slice(loaded)?;
+        let Some(routes) = json
+            .get_mut("effectPrograms")
+            .and_then(serde_json::Value::as_object_mut)
+        else {
+            return Ok(None);
+        };
+        let source_route = route_key(source.0);
+        let source_program = program_key(source.1);
+        let Some(value) = routes
+            .get(&source_route)
+            .and_then(|slots| slots.get(&source_program))
+            .cloned()
+        else {
+            return Ok(None);
+        };
+        let mut controls: GraphControls = serde_json::from_value(value)?;
+        let graph = Self::decode(loaded)?;
+        let route_defaults = graph
+            .route_controls
+            .get(&source_route)
+            .copied()
+            .unwrap_or_default();
+        for kind in 1..OUTPUT {
+            let settings = &graph.settings[kind];
+            if (kind == MIXER || settings.enabled)
+                && graph.steps.iter().any(|step| step.node == kind)
+            {
+                let defaults = route_defaults.0[kind].with_defaults(node_defaults(kind, settings));
+                controls.0[kind] = controls.0[kind].with_defaults(defaults);
+            }
+        }
+        let destination_route = route_key(destination.0);
+        let destination_program = program_key(destination.1);
+        let slots = routes
+            .entry(destination_route.clone())
+            .or_insert_with(|| serde_json::json!({}))
+            .as_object_mut()
+            .ok_or_else(|| invalid("expected an effect program object"))?;
+        if slots.contains_key(&destination_program) {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "destination effect program exists",
             ));
         }
-        temporary.persist(path)?;
-        Ok(encoded)
+        if slots.len() >= MAX_PROGRAMS_PER_ROUTE && !(moving && source_route == destination_route) {
+            return Err(invalid(
+                "effect program limit reached for destination route",
+            ));
+        }
+        slots.insert(destination_program.clone(), serde_json::to_value(controls)?);
+        if moving {
+            if let Some(slots) = routes
+                .get_mut(&source_route)
+                .and_then(serde_json::Value::as_object_mut)
+            {
+                slots.remove(&source_program);
+            }
+        }
+        if let Some(name) = graph.program_name(source.0, source.1) {
+            set_program_name(&mut json, destination_route, destination_program, name)?;
+            if moving {
+                remove_program_name(&mut json, &source_route, &source_program);
+            }
+        }
+        write_graph(path, loaded, &json).map(|bytes| Some((bytes, controls)))
     }
+
+    /// Remove one saved slot and retain the rest of the loaded document.
+    pub fn delete_program(
+        path: &Path,
+        address: RouteAddress,
+        program: ProgramAddress,
+        loaded: &[u8],
+    ) -> io::Result<Option<Vec<u8>>> {
+        let mut json: serde_json::Value = serde_json::from_slice(loaded)?;
+        let route = route_key(address);
+        let Some(slots) = json
+            .get_mut("effectPrograms")
+            .and_then(|programs| programs.get_mut(&route))
+            .and_then(serde_json::Value::as_object_mut)
+        else {
+            return Ok(None);
+        };
+        if slots.remove(&program_key(program)).is_none() {
+            return Ok(None);
+        }
+        remove_program_name(&mut json, &route, &program_key(program));
+        write_graph(path, loaded, &json).map(Some)
+    }
+}
+
+fn set_program_name(
+    json: &mut serde_json::Value,
+    route: String,
+    slot: String,
+    name: &str,
+) -> io::Result<()> {
+    let names = json
+        .as_object_mut()
+        .ok_or_else(|| invalid("expected a graph object"))?
+        .entry("effectProgramNames")
+        .or_insert_with(|| serde_json::json!({}))
+        .as_object_mut()
+        .ok_or_else(|| invalid("expected an effect program names object"))?;
+    let slots = names
+        .entry(route)
+        .or_insert_with(|| serde_json::json!({}))
+        .as_object_mut()
+        .ok_or_else(|| invalid("expected an effect program names route"))?;
+    slots.insert(slot, serde_json::Value::String(name.into()));
+    Ok(())
+}
+
+fn remove_program_name(json: &mut serde_json::Value, route: &str, slot: &str) {
+    if let Some(routes) = json
+        .get_mut("effectProgramNames")
+        .and_then(serde_json::Value::as_object_mut)
+    {
+        if let Some(slots) = routes
+            .get_mut(route)
+            .and_then(serde_json::Value::as_object_mut)
+        {
+            slots.remove(slot);
+            if slots.is_empty() {
+                routes.remove(route);
+            }
+        }
+    }
+}
+
+fn write_graph(path: &Path, loaded: &[u8], json: &serde_json::Value) -> io::Result<Vec<u8>> {
+    let mut encoded = serde_json::to_vec_pretty(json)?;
+    if encoded.len() as u64 >= MAX_DOCUMENT_BYTES {
+        encoded = serde_json::to_vec(json)?;
+    }
+    encoded.push(b'\n');
+    if encoded.len() as u64 > MAX_DOCUMENT_BYTES {
+        return Err(invalid("effect graph exceeds 64 KiB"));
+    }
+    let directory = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let mut temporary = tempfile::NamedTempFile::new_in(directory)?;
+    temporary.write_all(&encoded)?;
+    temporary.as_file().sync_all()?;
+    if EffectGraph::read(path)? != loaded {
+        return Err(io::Error::other(
+            "effect graph changed on disk; reload it before writing",
+        ));
+    }
+    temporary.persist(path)?;
+    Ok(encoded)
 }
 
 fn route_key(address: RouteAddress) -> String {
@@ -177,6 +358,8 @@ struct Document {
     route_controls: BTreeMap<String, GraphControls>,
     #[serde(default)]
     effect_programs: BTreeMap<String, EffectPrograms>,
+    #[serde(default)]
+    effect_program_names: BTreeMap<String, BTreeMap<String, String>>,
 }
 
 #[derive(Deserialize)]
@@ -218,6 +401,7 @@ pub struct EffectGraph {
     steps: Vec<PlanStep>,
     route_controls: BTreeMap<String, GraphControls>,
     effect_programs: BTreeMap<String, EffectPrograms>,
+    effect_program_names: BTreeMap<String, BTreeMap<String, String>>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -283,6 +467,20 @@ impl EffectGraph {
             {
                 return Err(invalid(format!(
                     "invalid saved effect programs for route {route}"
+                )));
+            }
+        }
+
+        for (route, names) in &document.effect_program_names {
+            let programs = document.effect_programs.get(route);
+            if !valid_route_key(route)
+                || names.iter().any(|(slot, name)| {
+                    !Self::valid_program_name(name)
+                        || !programs.is_some_and(|programs| programs.contains_key(slot))
+                })
+            {
+                return Err(invalid(format!(
+                    "invalid effect program names for route {route}"
                 )));
             }
         }
@@ -358,6 +556,7 @@ impl EffectGraph {
             steps,
             route_controls: document.route_controls,
             effect_programs: document.effect_programs,
+            effect_program_names: document.effect_program_names,
         })
     }
 
@@ -391,6 +590,67 @@ impl EffectGraph {
             ));
         }
         Ok(())
+    }
+
+    /// Describes the stored programs, using the same defaults as live recall.
+    pub fn saved_programs(&self, address: RouteAddress, rate: u32) -> Vec<EffectStatus> {
+        let key = route_key(address);
+        let Some(programs) = self.effect_programs.get(&key) else {
+            return Vec::new();
+        };
+        let mut nodes = NodeStatuses {
+            rows: [NodeStatus::default(); OUTPUT - 1],
+            len: 0,
+        };
+        let mut defaults = GraphControls::default();
+        let route_defaults = self.route_controls.get(&key).copied().unwrap_or_default();
+        for kind in 1..OUTPUT {
+            let settings = &self.settings[kind];
+            if (kind != MIXER && !settings.enabled)
+                || !self.steps.iter().any(|step| step.node == kind)
+            {
+                continue;
+            }
+            defaults.0[kind] = route_defaults.0[kind].with_defaults(node_defaults(kind, settings));
+            nodes.rows[nodes.len] = NodeStatus {
+                kind,
+                mode: settings.mode,
+                ..NodeStatus::default()
+            };
+            nodes.len += 1;
+        }
+        let mut result = Vec::with_capacity(programs.len());
+        for (key, controls) in programs {
+            let program = parse_program(key).expect("validated effect program address");
+            let mut nodes = nodes;
+            for node in &mut nodes.rows[..nodes.len] {
+                let values = controls.0[node.kind].with_defaults(defaults.0[node.kind]);
+                node.gain = values.gain;
+                node.mix = values.mix;
+                node.input_a_gain = values.input_a;
+                node.input_b_gain = values.input_b;
+                node.delay_time_ms = values.time.and_then(|unit| match (node.kind, node.mode) {
+                    (1, _) | (6, 0 | 1) => {
+                        let (base, span) =
+                            DimensionChorus::time_range(node.kind == 6, node.mode == 0);
+                        Some(base + span * unit)
+                    }
+                    (2, _) => {
+                        let rate = f64::from(rate);
+                        Some((rate * 0.2 * unit).round() * 1_000.0 / rate)
+                    }
+                    (3, _) | (4, 0..=2) | (6, 2) => Some(25.0 + 1_975.0 * unit),
+                    _ => None,
+                });
+            }
+            result.push(EffectStatus {
+                bank_number: Some(program.bank),
+                program_number: Some(program.program),
+                nodes,
+            });
+        }
+        result.sort_unstable_by_key(|program| (program.bank_number, program.program_number));
+        result
     }
 
     pub fn prepare_route(&self, rate: u32, address: RouteAddress) -> io::Result<EffectRack> {
@@ -498,7 +758,7 @@ impl EffectGraph {
                     },
                     gain: Ramp::new(1.0),
                     mix_target: settings.values.get(4).copied().unwrap_or(0.0),
-                    defaults: processor_defaults(&processor, settings),
+                    defaults: node_defaults(plan.node, settings),
                     processor,
                     saved: NodeControls::default(),
                     controls: NodeControls::default(),
@@ -608,19 +868,19 @@ impl NodeControls {
     }
 }
 
-fn processor_defaults(processor: &Processor, settings: &Settings) -> NodeControls {
+fn node_defaults(kind: usize, settings: &Settings) -> NodeControls {
     let values = &settings.values;
-    if matches!(processor, Processor::Mixer(_)) {
+    if kind == MIXER {
         return NodeControls {
             input_a: Some(values[0].into()),
             input_b: Some(values[1].into()),
             ..NodeControls::default()
         };
     }
-    let time = match processor {
-        Processor::Chorus(_) => Some(f64::from(values[2])),
-        Processor::Reverb(_) => Some(f64::from(values[1])),
-        Processor::Echo(_) => {
+    let time = match (kind, settings.mode) {
+        (1, _) | (6, 0 | 1) => Some(f64::from(values[2])),
+        (2, _) => Some(f64::from(values[1])),
+        (3, _) | (4, 0..=2) | (6, 2) => {
             Some(((0.025 * 80_f64.powf(f64::from(values[0])) - 0.025) / 1.975).clamp(0.0, 1.0))
         }
         _ => None,
@@ -675,6 +935,15 @@ pub struct EffectStatus {
     bank_number: Option<u16>,
     program_number: Option<u8>,
     nodes: NodeStatuses,
+}
+
+impl EffectStatus {
+    pub fn program_address(&self) -> Option<ProgramAddress> {
+        Some(ProgramAddress {
+            bank: self.bank_number?,
+            program: self.program_number?,
+        })
+    }
 }
 
 /// A partial edit to an already prepared graph processor.
@@ -796,6 +1065,25 @@ impl EffectRack {
         } else if self.program_keys.len() < MAX_PROGRAMS_PER_ROUTE {
             self.program_keys.push(key);
             self.program_values.push(controls);
+        }
+    }
+
+    /// Remove a callable slot without changing any processor targets or history.
+    pub fn remove_program(&mut self, address: ProgramAddress) {
+        let key = slot_id(address);
+        if let Some(index) = self
+            .program_keys
+            .iter()
+            .position(|&candidate| candidate == key)
+        {
+            self.program_keys.swap_remove(index);
+            self.program_values.swap_remove(index);
+        }
+        if self
+            .active_program
+            .is_some_and(|program| slot_id(program) == key)
+        {
+            self.active_program = None;
         }
     }
 

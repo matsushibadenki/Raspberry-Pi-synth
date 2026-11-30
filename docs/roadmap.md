@@ -37,6 +37,14 @@
 | 🟢 [Done] | 25. エフェクトプリセット | ルート別に CC113 で保存し、事前に読み込んだ値を Program Change で既存 DSP 状態に適用する。 |
 | 🟢 [Done] | 26. エフェクト専用プリセット選択 | CC114〜116 でルート別にエフェクトのみを呼び出し、音色と DSP 履歴を維持する。 |
 | 🟢 [Done] | 27. エフェクトの外部モニター | 既存 API にルート別の適用済みプリセットとノードごとの時間・ゲイン・ミックスを追加する。 |
+| 🟢 [Done] | 28. エフェクトの外部操作 | SSH トンネル経由の API でルート別のプリセットを呼び出し、時間・ゲイン・ミックスを調整する。 |
+| 🟢 [Done] | 29. エフェクトプリセットの外部保存 | API でルートとスロットを指定し、別スレッドで保存して演奏中に呼び出せるようにする。 |
+| 🟢 [Done] | 30. 保存済みエフェクトプリセットの一覧 | 既存のモニター API でルートごとのバンク・番号・設定を取得する。 |
+| 🟢 [Done] | 31. エフェクトプリセットの外部削除 | JSON と一覧、呼び出し用登録を更新し、現在の音色とエフェクト状態を維持する。 |
+| 🟢 [Done] | 32. エフェクトプリセットのコピー・移動 | ルート・バンク・番号を指定して別スロットに保存し、一覧と呼び出し用登録に反映する。 |
+| 🟢 [Done] | 33. エフェクトプリセット名 | API で保存済みスロットを命名し、一覧と適用中の表示へ反映する。 |
+| 🟢 [Done] | 34. エフェクトプリセット検索 | モニター API でルート内の保存済みプリセットを名前・バンク・番号で絞り込む。 |
+| 🟢 [Done] | 35. エフェクトプリセット一覧の並べ替えとページ分割 | ルート内の検索結果を指定の順序とページサイズで返す。 |
 | ⭕️ [Pending] | グラフの実機検証 | Pi 5 で重ね録りと並列エフェクトを動かし、48／384 kHz の CPU 負荷・xrun・MIDI 遅延を測定する。 |
 | ⭕️ [Pending] | 実機での動作と性能 | 48 kHz を基準に、384 kHz 対応 USB DAC の `hw:` 出力で実効レート・形式を確認する。各レートで8音＋連続 CC＋監視を30分間動かし、xrun 0 件と発音遅延 p95 ≤ 20 ms を目標にする。384 kHz の初期周期は1024フレーム。必要に応じて2048で再測定する。USB の再接続、SSH のアクセス制限、温度、CPU 負荷も確認する。 |
 | 🔴 [Later] | MIDI 2.0 | MIDI 2.0 の機器間の相互運用性を拡張する。 [MIDI Association UMP](https://midi.org/universal-midi-packet-ump-and-midi-2-0-protocol-specification) |
@@ -45,7 +53,7 @@
 ### 外部モニタリング
 
 - **接続** — 同一 LAN 上の PC から SSH ローカル転送で接続する。Pi の API は `127.0.0.1:8765` で待ち受ける。閲覧専用の非管理者 SSH アカウントを公開鍵認証に限定し、ホスト鍵を検証する。シェル、SFTP、その他の転送を無効にし、Pi の API へのローカル TCP 転送のみ許可する。別ネットワークからは、必要になった時点で VPN 経由の SSH を追加する。
-- **API** — `GET /api/v1/snapshot` は状態と現在の音色を同じ JSON スナップショットで返す。状態は音源の稼働状態、MIDI 入力・PCM 出力の接続状態、発音中のボイス数、起動後の xrun 累計、実効サンプルレート（Hz）と周期（フレーム）。パラメーターはブロック境界で適用済みの波形、カットオフ（Hz）、ADSR（時間は ms、サステインは 0–1）、出力ゲイン（dB）、プリセット名（未選択なら `null`）。書き込みメソッドは `405` を返す。
+- **API** — `GET /api/v1/snapshot` は状態と現在の音色を同じ JSON スナップショットで返す。状態は音源の稼働状態、MIDI 入力・PCM 出力の接続状態、発音中のボイス数、起動後の xrun 累計、実効サンプルレート（Hz）と周期（フレーム）。パラメーターはブロック境界で適用済みの波形、カットオフ（Hz）、ADSR（時間は ms、サステインは 0–1）、出力ゲイン（dB）、プリセット名（未選択なら `null`）。スナップショットへの書き込みは `405` を返す。エフェクトの操作には [専用 API](effects-graph.md) を使う。
 - **更新と障害時の表示** — 制御スレッドが最大 1 Hz で最新のスナップショットを公開し、HTTP 処理は別スレッドでそのコピーを返す。ネットワーク処理や JSON 生成は音声スレッドの外で行う。応答に起動ごとの `instance_id`、単調増加する `sequence`、取得からの経過時間 `age_ms` を含める。初回データの準備前、またはデータが 3 秒以上古い場合は `503` を返す。クライアントは 1 秒間隔の取得を基本とし、タイムアウトや `503` 時は最終値を古い値として表示し、再試行間隔を延ばす。
 - **完了条件** — Docker で模擬データの JSON、適用済みパラメーターの反映、`405` と `503` を検証する。Pi では許可鍵でのみ接続でき、SSH アカウントからシェル・SFTP・他ポートへの転送ができないことを確認する。演奏中に 1 Hz で取得し、ネットワークを切断・再接続しても発音が継続し、xrun が増えないことを確認する。
 
@@ -86,6 +94,14 @@
 | 🟢 [Done] | 25. Effect programs | Save by route with CC113 and apply preloaded settings to existing DSP state on Program Change. |
 | 🟢 [Done] | 26. Effect-only preset recall | Recall effects per route via CC114–116 while keeping the instrument patch and DSP history. |
 | 🟢 [Done] | 27. Remote effects monitoring | Add each route’s recalled effect preset and node time, gain, and mix targets to the existing API. |
+| 🟢 [Done] | 28. Remote effects control | Recall per-route presets and adjust time, gain, and mix through the existing SSH tunnel. |
+| 🟢 [Done] | 29. Remote effect preset saving | Save a route to a specified preset slot on a worker and register it for live recall. |
+| 🟢 [Done] | 30. Saved effect preset catalog | List each route’s saved program addresses and settings through the monitor API. |
+| 🟢 [Done] | 31. Remote effect preset deletion | Update the JSON, catalog, and recall table while preserving the current patch and effect state. |
+| 🟢 [Done] | 32. Copy and move effect presets | Transfer a saved preset between slots and refresh the catalog and live recall table. |
+| 🟢 [Done] | 33. Effect preset names | Name saved slots through the API and show names in the catalog and active preset display. |
+| 🟢 [Done] | 34. Effect preset search | Filter a route’s saved presets by name, bank, and program number through the monitor API. |
+| 🟢 [Done] | 35. Effect preset sorting and pagination | Return a route’s filtered catalog in the requested order and page size. |
 | ⭕️ [Pending] | Graph validation on Pi 5 | Measure CPU load, xruns, and MIDI latency at 48 and 384 kHz with overdubbing and parallel effects. |
 | ⭕️ [Pending] | Hardware and performance | Use 48 kHz as a baseline and verify the applied rate and format via `hw:` on a 384 kHz USB DAC. Test both rates for 30 minutes with eight voices, continuous CC, and monitoring. Target zero xruns and p95 note latency ≤ 20 ms. Start at 1024 frames at 384 kHz and retest at 2048 if needed. Verify USB reconnection and SSH access restrictions, and record CPU load and temperature. |
 | 🔴 [Later] | MIDI 2.0 | Extend MIDI 2.0 interoperability across devices. [MIDI Association UMP](https://midi.org/universal-midi-packet-ump-and-midi-2-0-protocol-specification) |
@@ -94,7 +110,7 @@
 ### Remote monitoring
 
 - **Connection**. Connect from a PC on the same LAN via SSH local forwarding. The API listens on `127.0.0.1:8765` on the Pi. Use a dedicated non-admin SSH account with public-key authentication and verify the host key. Disable shell, SFTP, and other forwarding. Allow local TCP forwarding only to the API. Add SSH over a VPN if access from another network is needed.
-- **API**. `GET /api/v1/snapshot` returns status and current patch parameters in one JSON snapshot. Status includes engine state, MIDI and PCM connection state, active voice count, xruns since launch, effective sample rate in Hz, and period in frames. Parameters reflect the values applied at a block boundary, including waveform, cutoff in Hz, ADSR with times in ms and sustain from 0 to 1, output gain in dB, and preset name or `null`. Write methods return `405`.
+- **API**. `GET /api/v1/snapshot` returns status and current patch parameters in one JSON snapshot. Status includes engine state, MIDI and PCM connection state, active voice count, xruns since launch, effective sample rate in Hz, and period in frames. Parameters reflect the values applied at a block boundary, including waveform, cutoff in Hz, ADSR with times in ms and sustain from 0 to 1, output gain in dB, and preset name or `null`. Writes to the snapshot return `405`. Use the [effects endpoint](effects-graph.md) to apply changes.
 - **Updates and failures**. The control thread publishes the latest snapshot at up to 1 Hz. A separate HTTP thread copies and serializes it. Include a per-launch `instance_id`, monotonically increasing `sequence`, and snapshot `age_ms`. Return `503` before the first snapshot or when it is at least three seconds old. Clients normally poll once a second. On timeout or `503`, mark the last values as stale and back off.
 - **Acceptance**. In Docker, verify the JSON with simulated data, applied parameter updates, and `405` and `503` responses. On the Pi, verify authorized-key access and that the account cannot open a shell, SFTP, or forward to other ports. Poll at 1 Hz during playback and disconnect and reconnect the client network. Playback should continue without additional xruns.
 
@@ -135,6 +151,14 @@
 | 🟢 [Done] | 25. 效果预设 | 通过 CC113 按路由保存，在 Program Change 时将预加载参数应用到现有 DSP 状态。 |
 | 🟢 [Done] | 26. 仅调用效果预设 | 通过 CC114 至 CC116 按路由独立调用效果，保留乐器音色和 DSP 历史。 |
 | 🟢 [Done] | 27. 远程效果监控 | 在现有 API 中返回各路由已调用的效果预设以及节点的时间、增益和干湿比目标。 |
+| 🟢 [Done] | 28. 远程效果控制 | 通过现有 SSH 隧道按路由调用预设并调整时间、增益和干湿比。 |
+| 🟢 [Done] | 29. 远程保存效果预设 | 通过 API 指定路由和槽位，由工作线程写入并登记以供实时调用。 |
+| 🟢 [Done] | 30. 已保存效果预设列表 | 通过监控 API 按路由列出已保存的库号、程序号和参数。 |
+| 🟢 [Done] | 31. 远程删除效果预设 | 更新 JSON、列表和调用表，同时保留当前音色及效果状态。 |
+| 🟢 [Done] | 32. 复制与移动效果预设 | 在槽位之间复制或移动已保存预设，并更新列表及实时调用表。 |
+| 🟢 [Done] | 33. 效果预设名称 | 通过 API 为已保存槽位命名，并更新列表和当前预设显示。 |
+| 🟢 [Done] | 34. 效果预设搜索 | 通过监控 API 按名称、库号与程序号筛选路由的已保存预设。 |
+| 🟢 [Done] | 35. 效果预设排序与分页 | 按指定顺序和页大小返回路由筛选后的预设列表。 |
 | ⭕️ [Pending] | 在 Pi 5 上验证连接图 | 在叠录和并行效果下测量 48 与 384 kHz 的 CPU 负荷、xrun 和 MIDI 延迟。 |
 | ⭕️ [Pending] | 实机与性能 | 以 48 kHz 为基准，在支持 384 kHz 的 USB DAC 上通过 `hw:` 确认实际采样率和格式。两个采样率下均以 8 音、连续 CC 和监控运行 30 分钟，目标为零次 xrun、起音延迟 p95 ≤ 20 ms。384 kHz 从 1024 帧开始，必要时用 2048 帧复测。验证 USB 重连及 SSH 访问限制，并记录 CPU 负载和温度。 |
 | 🔴 [Later] | MIDI 2.0 | 扩展 MIDI 2.0 设备间的互操作性。 [MIDI Association UMP](https://midi.org/universal-midi-packet-ump-and-midi-2-0-protocol-specification) |
@@ -143,7 +167,7 @@
 ### 远程监控
 
 - **连接**。同一局域网内的电脑通过 SSH 本地端口转发访问 Pi。API 监听 Pi 的 `127.0.0.1:8765`。使用专用非管理员账户和公钥认证，并验证主机密钥。禁用 Shell、SFTP 和其他转发，仅允许转发到 API 的本地 TCP 连接。如需跨网络访问，再通过 VPN 建立 SSH 连接。
-- **API**。`GET /api/v1/snapshot` 在同一份 JSON 快照中返回运行状态与当前音色。状态包括引擎运行状态、MIDI 输入与 PCM 输出连接状态、当前发音数、启动后累计 xrun、实际采样率（Hz）和周期（帧）。参数返回已在音频块边界生效的波形、截止频率（Hz）、ADSR（时间为 ms，延音电平为 0–1）、输出增益（dB）与预设名称（未选中时为 `null`）。写入方法返回 `405`。
+- **API**。`GET /api/v1/snapshot` 在同一份 JSON 快照中返回运行状态与当前音色。状态包括引擎运行状态、MIDI 输入与 PCM 输出连接状态、当前发音数、启动后累计 xrun、实际采样率（Hz）和周期（帧）。参数返回已在音频块边界生效的波形、截止频率（Hz）、ADSR（时间为 ms，延音电平为 0–1）、输出增益（dB）与预设名称（未选中时为 `null`）。写入快照接口会返回 `405`。请通过[效果接口](effects-graph.md)应用修改。
 - **更新与异常处理**。控制线程以最高 1 Hz 发布最新快照，独立的 HTTP 线程复制并序列化数据。响应包含每次启动时生成的 `instance_id`、单调递增的 `sequence` 和快照年龄 `age_ms`。首份快照尚未生成或数据已超过或达到 3 秒时返回 `503`。客户端通常每秒查询一次。超时或收到 `503` 时，将上次数据标为过期并延长重试间隔。
 - **验收**。在 Docker 中用模拟数据验证 JSON、已生效的参数更新，以及 `405` 和 `503` 响应。在 Pi 上验证只有授权密钥可以访问，且该账户无法打开 Shell、SFTP 或转发到其他端口。演奏时以 1 Hz 查询并断开、恢复客户端网络，确认播放持续且 xrun 计数没有增加。
 

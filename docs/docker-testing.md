@@ -336,7 +336,7 @@ Match User synth-monitor
 
 `status` 包括 MIDI 和 PCM 连接状态、发音数、累计 xrun、实际采样率和周期。`parameters` 和 `output` 包含平滑过渡的目标值。`preset_name` 为启动时指定的预设文件名（不含扩展名），未指定时为 `null`。
 
-[OpenSSH sshd_config](https://man.openbsd.org/sshd_config.5)
+[Effect monitoring and control](effects-graph.md) · [OpenSSH sshd_config](https://man.openbsd.org/sshd_config.5)
 
 ## MIDI CC
 

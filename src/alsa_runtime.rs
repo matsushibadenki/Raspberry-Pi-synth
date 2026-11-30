@@ -24,8 +24,12 @@ use raspberry_pi_synth::ump::RouteAddress;
 use rtrb::{Consumer, Producer, RingBuffer};
 
 use crate::bank_reload::LiveProgramBanks;
-use crate::effect_reload::{Generation, GraphLoader, GraphSave};
-use crate::monitor::{self, EngineState, Publisher, RouteStatus, Status};
+use crate::effect_reload::{
+    Generation, GraphLoader, GraphMutation, GraphSave, GraphWriteOutcome, ProgramCatalog,
+};
+use crate::monitor::{
+    self, CommandResult, EffectAction, EffectCommands, EngineState, Publisher, RouteStatus, Status,
+};
 
 const QUEUE_CAPACITY: usize = 256;
 const MULTI_ROUTE_QUEUE_CAPACITY: usize = 1024;
@@ -217,12 +221,15 @@ impl Route {
             self.graph_saves[usize::from(number - 112)] = Some(GraphSave {
                 revision,
                 address: self.address,
-                controls: if number == 113 {
-                    rack.program_snapshot()
-                } else {
-                    rack.controls()
+                operation: GraphMutation::Save {
+                    controls: if number == 113 {
+                        rack.program_snapshot()
+                    } else {
+                        rack.controls()
+                    },
+                    program: (number == 113).then_some(self.graph_program),
                 },
-                program: (number == 113).then_some(self.graph_program),
+                command_id: None,
             });
         }
     }
@@ -339,6 +346,7 @@ struct Renderer {
     graph_loader: Option<GraphLoader>,
     retiring_graphs: Option<Generation>,
     graph_revision: u64,
+    monitor_effects: Option<EffectCommands>,
 }
 
 impl Renderer {
@@ -372,6 +380,7 @@ impl Renderer {
                 graph_loader: None,
                 retiring_graphs: None,
                 graph_revision: 0,
+                monitor_effects: None,
             },
             MidiSender {
                 queue: producer,
@@ -416,24 +425,95 @@ impl Renderer {
         let Some(loader) = &mut self.graph_loader else {
             return;
         };
+        if let Ok(result) = loader.saved_programs.pop() {
+            let saved = result.save;
+            let mut response = match (result.outcome, saved.operation) {
+                (GraphWriteOutcome::Missing, _) => CommandResult::ProgramMissing,
+                (GraphWriteOutcome::Conflict, _) => CommandResult::TransferConflict,
+                (GraphWriteOutcome::Transferred(_), _) => CommandResult::TransferSuperseded,
+                (GraphWriteOutcome::Written, GraphMutation::Delete(_)) => {
+                    CommandResult::DeleteSuperseded
+                }
+                (GraphWriteOutcome::Written, _) => CommandResult::SaveSuperseded,
+                (GraphWriteOutcome::Failed, GraphMutation::Delete(_)) => {
+                    CommandResult::DeleteFailed
+                }
+                (GraphWriteOutcome::Failed, GraphMutation::Transfer(_)) => {
+                    CommandResult::TransferFailed
+                }
+                (GraphWriteOutcome::Failed, _) => CommandResult::SaveFailed,
+            };
+            if saved.revision == self.graph_revision {
+                let source = self.routes.iter().position(|route| {
+                    route.address == saved.address && route.output.rack.is_some()
+                });
+                match (source, result.outcome, saved.operation) {
+                    (
+                        Some(source),
+                        GraphWriteOutcome::Written,
+                        GraphMutation::Save {
+                            controls,
+                            program: Some(program),
+                        },
+                    ) => {
+                        self.routes[source]
+                            .output
+                            .rack
+                            .as_mut()
+                            .unwrap()
+                            .register_program(program, controls);
+                        response = CommandResult::Saved;
+                    }
+                    (Some(source), GraphWriteOutcome::Written, GraphMutation::Delete(program)) => {
+                        self.routes[source]
+                            .output
+                            .rack
+                            .as_mut()
+                            .unwrap()
+                            .remove_program(program);
+                        response = CommandResult::Deleted;
+                    }
+                    (
+                        Some(source),
+                        GraphWriteOutcome::Transferred(controls),
+                        GraphMutation::Transfer(transfer),
+                    ) => {
+                        let (target, program) = transfer.destination;
+                        if let Some(destination) = self.routes.iter().position(|route| {
+                            route.address == target && route.output.rack.is_some()
+                        }) {
+                            if transfer.moving {
+                                self.routes[source]
+                                    .output
+                                    .rack
+                                    .as_mut()
+                                    .unwrap()
+                                    .remove_program(transfer.source);
+                            }
+                            self.routes[destination]
+                                .output
+                                .rack
+                                .as_mut()
+                                .unwrap()
+                                .register_program(program, controls);
+                            response = if transfer.moving {
+                                CommandResult::Moved
+                            } else {
+                                CommandResult::Copied
+                            };
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if let (Some(commands), Some(id)) = (&mut self.monitor_effects, saved.command_id) {
+                commands.complete(id, response);
+            }
+        }
         if self.retiring_graphs.is_none() && !loader.retired.is_full() {
             if let Ok(mut next) = loader.updates.pop() {
                 self.install_graphs(&mut next);
                 self.retiring_graphs = Some(next);
-            }
-        }
-        let loader = self.graph_loader.as_mut().expect("graph loader");
-        if let Ok(saved) = loader.saved_programs.pop() {
-            if saved.revision == self.graph_revision {
-                if let Some(route) = self
-                    .routes
-                    .iter_mut()
-                    .find(|route| route.address == saved.address)
-                {
-                    if let (Some(rack), Some(program)) = (&mut route.output.rack, saved.program) {
-                        rack.register_program(program, saved.controls);
-                    }
-                }
             }
         }
         if let Some(retiring) = &mut self.retiring_graphs {
@@ -499,6 +579,83 @@ impl Renderer {
         }
 
         self.service_graphs();
+        if let Some(commands) = &mut self.monitor_effects {
+            commands.service(|id, address, action| {
+                if let EffectAction::Transfer(transfer) = action {
+                    let Some(route) = self
+                        .routes
+                        .iter()
+                        .find(|route| route.address == transfer.destination.0)
+                    else {
+                        return Some(CommandResult::RouteMissing);
+                    };
+                    if route.output.rack.is_none() {
+                        return Some(CommandResult::GraphMissing);
+                    }
+                }
+
+                let Some(route) = self
+                    .routes
+                    .iter_mut()
+                    .find(|route| route.address == address)
+                else {
+                    return Some(CommandResult::RouteMissing);
+                };
+                let Some(rack) = &mut route.output.rack else {
+                    return Some(CommandResult::GraphMissing);
+                };
+                Some(match action {
+                    EffectAction::Save(_) | EffectAction::Delete(_) | EffectAction::Transfer(_) => {
+                        let busy = match action {
+                            EffectAction::Save(_) => CommandResult::SaveBusy,
+                            EffectAction::Delete(_) => CommandResult::DeleteBusy,
+                            _ => CommandResult::TransferBusy,
+                        };
+                        let Some(loader) = &mut self.graph_loader else {
+                            return Some(CommandResult::GraphMissing);
+                        };
+                        if loader.saves.is_abandoned() || loader.saves.is_full() {
+                            return Some(busy);
+                        }
+                        let operation = match action {
+                            EffectAction::Save(program) => GraphMutation::Save {
+                                controls: rack.program_snapshot(),
+                                program: Some(program),
+                            },
+                            EffectAction::Delete(program) => GraphMutation::Delete(program),
+                            EffectAction::Transfer(transfer) => GraphMutation::Transfer(transfer),
+                            _ => unreachable!("graph write command"),
+                        };
+                        let save = GraphSave {
+                            revision: self.graph_revision,
+                            address,
+                            operation,
+                            command_id: Some(id),
+                        };
+                        return if loader.saves.push(save).is_ok() {
+                            None
+                        } else {
+                            Some(busy)
+                        };
+                    }
+                    EffectAction::Recall(program) => {
+                        if rack.select_program(program) {
+                            route.graph_program = program;
+                            CommandResult::Applied
+                        } else {
+                            CommandResult::ProgramMissing
+                        }
+                    }
+                    EffectAction::Edit(edit) => match rack.edit(edit) {
+                        Ok(()) => CommandResult::Applied,
+                        Err(effects::EffectEditError::NodeMissing) => CommandResult::NodeMissing,
+                        Err(effects::EffectEditError::InvalidParameter) => {
+                            CommandResult::InvalidParameter
+                        }
+                    },
+                })
+            });
+        }
         mix.fill([0.0; 2]);
         if self.routes.len() == 1 {
             mono.fill(0.0);
@@ -1107,8 +1264,10 @@ fn play(source: MidiSource, device: &str, options: Options<'_>) -> Result<(), Bo
         output: output.apply(patch.output),
         ..patch
     };
+    let catalog_channel = (enable_monitor && effect_graph.is_some()).then(ProgramCatalog::channel);
+    let catalog = catalog_channel.as_ref().map(|(catalog, _)| catalog.clone());
     let prepared_graph = effect_graph
-        .map(|path| GraphLoader::start(path, settings.rate, &addresses))
+        .map(|path| GraphLoader::start(path, settings.rate, &addresses, catalog_channel))
         .transpose()?;
     let (mut renderer, sender) = Renderer::build(settings.rate, &addresses, patch, sound)?;
     if let Some((loader, mut initial)) = prepared_graph {
@@ -1120,7 +1279,9 @@ fn play(source: MidiSource, device: &str, options: Options<'_>) -> Result<(), Bo
         let preset_name = preset_path
             .and_then(Path::file_stem)
             .map(|name| name.to_string_lossy().into_owned());
-        Some(monitor::start(preset_name)?)
+        let (publisher, effects) = monitor::start(preset_name, catalog)?;
+        renderer.monitor_effects = Some(effects);
+        Some(publisher)
     } else {
         None
     };
