@@ -1,0 +1,13 @@
+# Rust build artifacts
+/target/
+
+# Local configuration
+.env
+.env.*
+!.env.example
+/.cargo/config.toml
+
+# macOS and editor files
+.DS_Store
+*.swp
+*~

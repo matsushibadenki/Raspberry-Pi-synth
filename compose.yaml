@@ -1,0 +1,8 @@
+services:
+  pi-test:
+    platform: linux/arm64
+    build: .
+    environment:
+      CARGO_TARGET_DIR: /tmp/pi-cargo-target
+    volumes:
+      - .:/workspace
