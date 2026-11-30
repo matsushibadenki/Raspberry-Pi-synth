@@ -1,3 +1,4 @@
+use serde::{Deserialize, Serialize};
 use std::f32::consts::{PI, TAU};
 
 pub const VOICE_COUNT: usize = 8;
@@ -7,13 +8,15 @@ const LIMIT: f32 = 0.95;
 const KNEE: f32 = 0.8;
 const HEADROOM: f32 = 0.25;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Waveform {
     Sine,
     Saw,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct Parameters {
     pub waveform: Waveform,
     pub cutoff_hz: f32,
@@ -35,6 +38,17 @@ impl Default for Parameters {
             release_ms: 5.0,
             gain_db: 0.0,
         }
+    }
+}
+
+impl Parameters {
+    pub(crate) fn is_valid(self) -> bool {
+        (20.0..=20_000.0).contains(&self.cutoff_hz)
+            && (0.0..=1.0).contains(&self.sustain)
+            && (-60.0..=24.0).contains(&self.gain_db)
+            && [self.attack_ms, self.decay_ms, self.release_ms]
+                .iter()
+                .all(|time| (0.0..=5_000.0).contains(time))
     }
 }
 
@@ -251,17 +265,7 @@ impl PolySynth {
     /// ramp over 10 ms. ADSR durations take effect when each stage begins.
     /// Returns false for out-of-range or non-finite parameters.
     pub fn set_parameters(&mut self, parameters: Parameters) -> bool {
-        if !(20.0..=20_000.0).contains(&parameters.cutoff_hz)
-            || !(0.0..=1.0).contains(&parameters.sustain)
-            || !(-60.0..=24.0).contains(&parameters.gain_db)
-            || [
-                parameters.attack_ms,
-                parameters.decay_ms,
-                parameters.release_ms,
-            ]
-            .iter()
-            .any(|time| !(0.0..=5_000.0).contains(time))
-        {
+        if !parameters.is_valid() {
             return false;
         }
 
@@ -386,6 +390,15 @@ impl PolySynth {
             if let Some(voice) = &mut slot.voice {
                 voice.release(self.fade_frames, self.order);
             }
+        }
+    }
+
+    /// Clears all voices and tails immediately when there is no PCM stream.
+    pub fn reset_voices(&mut self) {
+        self.notes.fill(NoteOrder::default());
+        for slot in &mut self.voices {
+            slot.voice = None;
+            slot.tail = Ramp::new(0.0);
         }
     }
 

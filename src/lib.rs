@@ -1,6 +1,7 @@
 //! Hardware-independent synthesis for a mono stream of normalized PCM samples.
 
 mod poly;
+pub mod preset;
 pub use poly::{Parameters, PolySynth, VOICE_COUNT, Waveform};
 use std::f64::consts::TAU;
 

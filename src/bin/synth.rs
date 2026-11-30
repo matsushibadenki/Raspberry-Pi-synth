@@ -3,6 +3,10 @@
 mod alsa_runtime;
 
 #[cfg(target_os = "linux")]
+#[path = "../monitor.rs"]
+mod monitor;
+
+#[cfg(target_os = "linux")]
 fn main() -> std::process::ExitCode {
     match alsa_runtime::run() {
         Ok(()) => std::process::ExitCode::SUCCESS,

@@ -1,5 +1,9 @@
 # Raspberry Pi シンセサイザー設計
 
+![Raspberry Pi 5、USB MIDI 鍵盤、USB オーディオインターフェイスとスピーカーを並べたハードウェア構成イメージ](docs/images/raspberry-pi-5-hardware.png)
+
+*ハードウェア構成イメージ（生成画像）*
+
 ![Raspberry Pi 5 シンセサイザーの全体構成。USB MIDI 鍵盤から Rust 音源と USB オーディオを経由してスピーカーへ出力し、外部 PC は SSH トンネル経由で状態とパラメーターを参照する。](docs/images/system-block-diagram.png)
 
 日本語 · [English](docs/design.en.md) · [简体中文](docs/design.zh-CN.md) · [Docker テスト手順](docs/docker-testing.md)

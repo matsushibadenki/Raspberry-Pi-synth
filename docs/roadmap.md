@@ -12,8 +12,8 @@
 | 🟢 [Done] | 1. 単音の Rust 音源 | ALSA に依存しない正弦波音源を実装済み。Linux ARM64 の Docker で、48 kHz の MIDI ノート 69 が 440 Hz となり、Note Off 後に無音へ戻ることを確認した。 |
 | 🟢 [Done] | 2. MIDI 入力から PCM 出力まで接続 | ALSA Sequencer、有界イベントキュー、音源、ALSA PCM をつなぐ。模擬イベントで Note On・Off、velocity 0、ブロック内の発音位置、キュー飽和後の消音を検証し、ALSA `null` へ出力する。 |
 | 🟢 [Done] | 3. 8 音ポリフォニーと音色 | 帯域制限した鋸歯状波、ローパス、ADSR、出力ゲイン、ピーク制限を実装。ARM64 Docker で 9 音目のボイス再利用、同音連打、古い Note Off、パラメーター平滑化を確認した。 |
-| 🟠 [Next] | 4. プリセットと復旧処理 | バージョン付き JSON の保存・読込、MIDI 入力切断時のボイス解放、PCM の xrun と再接続処理を実装する。破損プリセットの拒否、設定の保持、復旧後に無音から再開することをテストする。 |
-| 🟠 [Next] | 5. 外部参照 API | 手順 4 の後に読み取り専用 API を追加し、Docker で応答と異常系を検証する。 |
+| 🟢 [Done] | 4. プリセットと復旧処理 | バージョン付き JSON の保存・再読込、MIDI 切断時のフェード、PCM の xrun 計数・復旧と再接続を実装。ARM64 Docker で破損ファイルの拒否、設定保持、模擬 xrun、ALSA `null` の再オープンと無音からの復帰を確認した。 |
+| 🟢 [Done] | 5. 外部参照 API | ループバックの読み取り専用 API を実装。ARM64 Docker で JSON、プリセット再読込の反映、`405`、`503` を確認した。 |
 | ⭕️ [Pending] | 実機での動作と性能 | 手順 2 の後に Pi 5 で単音を演奏し、手順 4 の後に USB の抜き差しを確認する。8 音と連続 CC で 30 分間 xrun 0 件、100 回の発音測定で p95 ≤ 20 ms を目標にする。 参照 API の SSH 接続と演奏への影響も確認する。 |
 | 🔴 [Later] | 操作・出力の拡張 | 物理ノブ、小型表示器、I²S DAC、エフェクト。画面を追加する場合は英語・日本語・简体中文に対応する。 |
 
@@ -36,8 +36,8 @@
 | 🟢 [Done] | 1. Single-voice Rust engine | Implemented the ALSA-independent sine engine. Linux ARM64 Docker tests confirmed that MIDI note 69 produces 440 Hz at 48 kHz and Note Off returns to silence. |
 | 🟢 [Done] | 2. MIDI-to-PCM path | Connect ALSA Sequencer, a bounded event queue, the engine, and ALSA PCM. Test Note On and Off, velocity zero, event placement within the block, and silence after queue overflow with simulated events. Output to ALSA `null`. |
 | 🟢 [Done] | 3. Eight voices and sound shaping | Implemented band-limited sawtooth, low-pass filtering, ADSR, output gain, and peak limiting. ARM64 Docker tests verified ninth-note voice stealing, repeated notes, stale Note Off events, and parameter smoothing. |
-| 🟠 [Next] | 4. Presets and recovery | Implement versioned JSON presets, voice release on MIDI disconnection, PCM recovery from xruns, and audio reconnection. Test malformed preset rejection, retention of active settings, and restart from silence. |
-| 🟠 [Next] | 5. Remote read API | Add the read-only API after step 4 and test responses and failure cases in Docker. |
+| 🟢 [Done] | 4. Presets and recovery | Implemented versioned JSON save and reload, fade on MIDI disconnect, PCM xrun counting and recovery, and reconnection. ARM64 Docker verified rejection of corrupt files, settings retention, simulated xruns, and silent restart after reopening ALSA `null`. |
+| 🟢 [Done] | 5. Remote read API | Implemented the loopback read-only API. ARM64 Docker verified JSON, live preset reload, `405`, and `503` responses. |
 | ⭕️ [Pending] | Hardware and performance | Play a single voice on the Pi 5 after step 2 and verify USB reconnection after step 4. Target zero xruns during 30 minutes with eight voices and continuous CC, and p95 latency ≤ 20 ms across 100 measurements. Verify SSH access to the API and its effect on playback. |
 | 🔴 [Later] | Controls and output options | Physical controls, compact display, I²S DAC, and effects. Support English, Japanese, and Simplified Chinese if a UI is added. |
 
@@ -60,8 +60,8 @@
 | 🟢 [Done] | 1. Rust 单音引擎 | 已实现独立于 ALSA 的正弦波引擎。在 Linux ARM64 Docker 中确认 48 kHz 采样率下 MIDI 音符 69 对应 440 Hz，Note Off 后恢复静音。 |
 | 🟢 [Done] | 2. MIDI 到 PCM 的信号路径 | 连接 ALSA Sequencer、有界事件队列、音频引擎和 ALSA PCM。用模拟事件验证 Note On、Note Off、力度为 0、事件在音频块内的位置和队列溢出后的静音，并输出到 ALSA `null`。 |
 | 🟢 [Done] | 3. 8 音复音与音色 | 已实现带限锯齿波、低通滤波、ADSR、输出增益和峰值限制，并在 ARM64 Docker 中验证第 9 个音符的发音单元复用、同音连击、旧 Note Off 和参数平滑。 |
-| 🟠 [Next] | 4. 预设与故障恢复 | 实现带版本号的 JSON 预设、MIDI 输入断开时释放发音单元，以及 PCM xrun 恢复和音频设备重连。验证损坏预设会被拒绝，当前设置得以保留，恢复播放时从静音开始。 |
-| 🟠 [Next] | 5. 远程只读 API | 第 4 步之后添加只读 API，并在 Docker 中验证响应及异常情况。 |
+| 🟢 [Done] | 4. 预设与故障恢复 | 已实现带版本号的 JSON 保存与重新加载、MIDI 断开时淡出，以及 PCM xrun 计数、恢复和重连。在 ARM64 Docker 中验证了损坏文件被拒绝、当前设置得以保留、模拟 xrun，以及重开 ALSA `null` 后从静音恢复。 |
+| 🟢 [Done] | 5. 远程只读 API | 已实现环回地址上的只读 API。在 ARM64 Docker 中验证了 JSON、预设重新加载及 `405`、`503` 响应。 |
 | ⭕️ [Pending] | 实机与性能 | 第 2 步后在 Pi 5 上验证单音演奏，第 4 步后验证 USB 重连。目标是在 8 音和连续 CC 下运行 30 分钟且无 xrun，100 次起音测量的 p95 延迟 ≤ 20 ms。 验证通过 SSH 访问 API，以及监控对演奏的影响。 |
 | 🔴 [Later] | 操作与输出扩展 | 实体旋钮、小型显示屏、I²S DAC 和效果器。若添加界面，支持英语、日语与简体中文。 |
 
