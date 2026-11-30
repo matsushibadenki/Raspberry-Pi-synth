@@ -4,54 +4,26 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use alsa::pcm::{Access, Format, HwParams, IO, PCM};
-use alsa::seq::{
-    Addr, ClientIter, Connect, EvCtrl, EvNote, Event, EventType, PortCap, PortIter, PortSubscribe,
-    PortType, Seq,
+use alsa::Direction;
+use alsa::poll::{self, Descriptors, Flags};
+use alsa::seq::{Connect, EvCtrl, EvNote, Event, EventType};
+use raspberry_pi_synth::PolySynth;
+use raspberry_pi_synth::audio::{MixStrip, StereoFrame};
+use raspberry_pi_synth::effects::{self, StereoDelay};
+use raspberry_pi_synth::hardware::midi::{
+    self as midi_device, Connection, InputName, InputSelector,
 };
-use alsa::{Direction, ValueOr};
-use raspberry_pi_synth::{Parameters, PolySynth, Waveform, preset};
+use raspberry_pi_synth::hardware::pcm::{
+    self as pcm_output, Config, Encoding, RATES, Settings, device_unavailable, write_block,
+};
+use raspberry_pi_synth::midi::{Block, Message};
+use raspberry_pi_synth::preset::{self, OutputParameters, Patch};
 use rtrb::{Consumer, Producer, RingBuffer};
 
 use crate::monitor::{self, EngineState, Publisher, Status};
 
-const SAMPLE_RATE: u32 = 48_000;
-const PERIOD: u32 = 128;
-const CHANNELS: usize = 2;
 const QUEUE_CAPACITY: usize = 256;
 const RECONNECT_DELAY: Duration = Duration::from_secs(1);
-
-#[derive(Clone, Copy)]
-enum Message {
-    On { note: u8, velocity: u8 },
-    Off(u8),
-    Control { number: u32, value: u8 },
-    Release,
-}
-
-fn decode(event: &Event<'_>) -> Option<Message> {
-    if event.get_type() == EventType::Controller {
-        let control = event.get_data::<EvCtrl>()?;
-        return (control.channel == 0 && (0..=127).contains(&control.value)).then_some(
-            Message::Control {
-                number: control.param,
-                value: control.value as u8,
-            },
-        );
-    }
-    let note = event.get_data::<EvNote>()?;
-    if note.channel != 0 {
-        return None;
-    }
-    match event.get_type() {
-        EventType::Noteon if note.velocity != 0 => Some(Message::On {
-            note: note.note,
-            velocity: note.velocity,
-        }),
-        EventType::Noteon | EventType::Noteoff => Some(Message::Off(note.note)),
-        _ => None,
-    }
-}
 
 struct TimedMessage {
     at: Instant,
@@ -65,7 +37,7 @@ struct MidiSender {
 
 impl MidiSender {
     fn send(&mut self, at: Instant, message: Message) {
-        // Resume accepting events once the consumer starts its overflow reset.
+        // Resume accepting events after the consumer drains and resets.
         if !self.overflow.load(Ordering::Acquire)
             && self.queue.push(TimedMessage { at, message }).is_err()
         {
@@ -79,11 +51,12 @@ struct Renderer {
     overflow: Arc<AtomicBool>,
     pending: Option<TimedMessage>,
     synth: PolySynth,
+    sample_rate: u32,
     accept_after: Option<Instant>,
 }
 
 impl Renderer {
-    fn new() -> (Self, MidiSender) {
+    fn new(sample_rate: u32) -> (Self, MidiSender) {
         let (producer, consumer) = RingBuffer::new(QUEUE_CAPACITY);
         let overflow = Arc::new(AtomicBool::new(false));
         (
@@ -91,7 +64,8 @@ impl Renderer {
                 queue: consumer,
                 overflow: Arc::clone(&overflow),
                 pending: None,
-                synth: PolySynth::new(SAMPLE_RATE).unwrap(),
+                synth: PolySynth::new(sample_rate).unwrap(),
+                sample_rate,
                 accept_after: None,
             },
             MidiSender {
@@ -106,18 +80,30 @@ impl Renderer {
         self.accept_after = Some(now);
     }
 
-    fn render(&mut self, start: Instant, mono: &mut [f32], stereo: &mut [i16]) {
-        if self.overflow.swap(false, Ordering::AcqRel) {
+    #[cfg(test)]
+    fn render(&mut self, start: Instant, mono: &mut [f32]) {
+        self.render_events(start, mono, |_, _| {});
+    }
+
+    fn render_events(
+        &mut self,
+        start: Instant,
+        mono: &mut [f32],
+        mut on_event: impl FnMut(usize, Message),
+    ) {
+        if self.overflow.load(Ordering::Acquire) {
             self.pending = None;
             for _ in 0..QUEUE_CAPACITY {
                 if self.queue.pop().is_err() {
                     break;
                 }
             }
-            self.apply(Message::Release);
+            self.synth.apply_midi(Message::InputReset);
+            self.overflow.store(false, Ordering::Release);
         }
 
-        let mut cursor = 0;
+        let frames = mono.len();
+        let mut block = Block::new(&mut self.synth, mono);
         // Bound the work even if another thread feeds MIDI continuously.
         for _ in 0..QUEUE_CAPACITY {
             let Some(event) = self.pending.take().or_else(|| self.queue.pop().ok()) else {
@@ -128,221 +114,61 @@ impl Renderer {
             }
             let elapsed = event.at.saturating_duration_since(start);
             let frame =
-                (elapsed.as_nanos() * u128::from(SAMPLE_RATE) + 500_000_000) / 1_000_000_000;
-            if frame >= mono.len() as u128 {
+                (elapsed.as_nanos() * u128::from(self.sample_rate) + 500_000_000) / 1_000_000_000;
+            if frame >= frames as u128 {
                 self.pending = Some(event);
                 break;
             }
-            let frame = (frame as usize).max(cursor);
-            self.synth.render(&mut mono[cursor..frame]);
-            self.apply(event.message);
-            cursor = frame;
+            block.apply_at(frame as usize, event.message);
+            on_event(block.position(), event.message);
         }
-        self.synth.render(&mut mono[cursor..]);
-        for (sample, frame) in mono.iter().zip(stereo.as_chunks_mut::<CHANNELS>().0) {
-            frame.fill((sample * f32::from(i16::MAX)).round() as i16);
-        }
-    }
-
-    fn apply(&mut self, message: Message) {
-        match message {
-            Message::On { note, velocity } => self.synth.note_on(note, velocity),
-            Message::Off(note) => self.synth.note_off(note),
-            Message::Release => self.synth.release(),
-            Message::Control { number, value } => {
-                let mut parameters = self.synth.parameters();
-                let unit = f32::from(value) / 127.0;
-                match number {
-                    7 => parameters.gain_db = -60.0 + 60.0 * unit,
-                    70 => {
-                        parameters.waveform = if value < 64 {
-                            Waveform::Sine
-                        } else {
-                            Waveform::Saw
-                        }
-                    }
-                    72 => parameters.release_ms = 5.0 + 1_995.0 * unit,
-                    73 => parameters.attack_ms = 5.0 + 1_995.0 * unit,
-                    74 => parameters.cutoff_hz = 20.0 * 1_000.0_f32.powf(unit),
-                    75 => parameters.decay_ms = 5.0 + 1_995.0 * unit,
-                    79 => parameters.sustain = unit,
-                    _ => return,
-                }
-                self.synth.set_parameters(parameters);
-            }
-        }
+        block.finish();
     }
 }
 
-fn open_pcm(device: &str) -> alsa::Result<(PCM, usize, usize)> {
-    let pcm = PCM::new(device, Direction::Playback, false)?;
-    let (period, buffer) = {
-        let hw = HwParams::any(&pcm)?;
-        hw.set_access(Access::RWInterleaved)?;
-        hw.set_format(Format::s16())?;
-        hw.set_channels(CHANNELS as u32)?;
-        hw.set_rate(SAMPLE_RATE, ValueOr::Nearest)?;
-        hw.set_period_size_near(PERIOD.into(), ValueOr::Nearest)?;
-        hw.set_buffer_size_near((3 * PERIOD).into())?;
-        pcm.hw_params(&hw)?;
-        let applied = pcm.hw_params_current()?;
-        (
-            applied.get_period_size()? as usize,
-            applied.get_buffer_size()? as usize,
-        )
-    };
-    let sw = pcm.sw_params_current()?;
-    sw.set_avail_min(period as _)?;
-    sw.set_start_threshold(buffer.saturating_sub(period).max(period) as _)?;
-    pcm.sw_params(&sw)?;
-    drop(sw);
-    Ok((pcm, period, buffer))
-}
-
-fn write_block(pcm: &PCM, io: &IO<'_, i16>, samples: &[i16], xruns: &mut u64) -> alsa::Result<()> {
-    write_pcm(
-        samples,
-        xruns,
-        |samples| io.writei(samples),
-        |error| pcm.try_recover(error, true),
-    )
-}
-
-fn write_pcm(
-    mut samples: &[i16],
-    xruns: &mut u64,
-    mut write: impl FnMut(&[i16]) -> alsa::Result<usize>,
-    mut recover: impl FnMut(alsa::Error) -> alsa::Result<()>,
-) -> alsa::Result<()> {
-    let mut recovered = false;
-    while !samples.is_empty() {
-        match write(samples) {
-            Ok(0) => return Err(alsa::Error::new("PCM made no progress", libc::EIO)),
-            Ok(frames) => samples = &samples[frames * CHANNELS..],
-            Err(error) => {
-                if error.errno() == libc::EPIPE {
-                    *xruns += 1;
-                }
-                if recovered || device_unavailable(&error) {
-                    return Err(error);
-                }
-                recover(error)?;
-                recovered = true;
-            }
-        }
+fn receive_midi(connection: Connection, channel: u8, sender: &mut MidiSender) -> alsa::Result<()> {
+    let Connection {
+        seq,
+        source,
+        destination,
+    } = connection;
+    let descriptors = (&seq, Some(Direction::Capture));
+    let mut poll_fds = descriptors.get()?;
+    if poll_fds.is_empty() {
+        return Err(alsa::Error::new(
+            "MIDI input has no poll descriptors",
+            libc::ENODEV,
+        ));
     }
-    Ok(())
-}
-
-fn device_unavailable(error: &alsa::Error) -> bool {
-    matches!(
-        error.errno(),
-        libc::ENODEV
-            | libc::ENOENT
-            | libc::ENXIO
-            | libc::EIO
-            | libc::EBUSY
-            | libc::ENOTTY
-            | libc::ENODATA
-            | libc::EBADFD
-    )
-}
-
-struct MidiIdentity {
-    client: String,
-    port: String,
-}
-
-impl MidiIdentity {
-    fn from_address(seq: &Seq, address: Addr) -> alsa::Result<Self> {
-        Ok(Self {
-            client: seq
-                .get_any_client_info(address.client)?
-                .get_name()?
-                .to_owned(),
-            port: seq.get_any_port_info(address)?.get_name()?.to_owned(),
-        })
-    }
-
-    fn resolve(&self, seq: &Seq) -> Option<Addr> {
-        let mut matches = ClientIter::new(seq)
-            .filter(|client| client.get_name().is_ok_and(|name| name == self.client))
-            .flat_map(|client| PortIter::new(seq, client.get_client()))
-            .filter(|port| {
-                port.get_capability()
-                    .contains(PortCap::READ | PortCap::SUBS_READ)
-                    && port.get_name().is_ok_and(|name| name == self.port)
-            })
-            .map(|port| Addr {
-                client: port.get_client(),
-                port: port.get_port(),
-            });
-        let address = matches.next()?;
-        matches.next().is_none().then_some(address)
-    }
-}
-
-fn midi_address(source: &str) -> Result<Addr, Box<dyn Error>> {
-    let (client, port) = source
-        .split_once(':')
-        .ok_or("expected numeric MIDI client:port")?;
-    Ok(Addr {
-        client: i32::from(client.parse::<u8>()?),
-        port: i32::from(port.parse::<u8>()?),
-    })
-}
-
-fn connect_midi(
-    initial: Addr,
-    identity: &mut Option<MidiIdentity>,
-) -> alsa::Result<(Seq, Addr, Addr)> {
-    let seq = Seq::open(None, Some(Direction::Capture), true)?;
-    seq.set_client_name(c"Raspberry Pi Synth")?;
-    let source = match identity {
-        Some(known) => known
-            .resolve(&seq)
-            .ok_or_else(|| alsa::Error::new("MIDI device missing or ambiguous", libc::ENODEV))?,
-        None => initial,
-    };
-    let name = MidiIdentity::from_address(&seq, source)?;
-    let port = seq.create_simple_port(
-        c"MIDI In",
-        PortCap::WRITE | PortCap::SUBS_WRITE,
-        PortType::MIDI_GENERIC | PortType::APPLICATION,
-    )?;
-    let dest = Addr {
-        client: seq.client_id()?,
-        port,
-    };
-    let subscription = PortSubscribe::empty()?;
-    subscription.set_sender(source);
-    subscription.set_dest(dest);
-    seq.subscribe_port(&subscription)?;
-    *identity = Some(name);
-    Ok((seq, source, dest))
-}
-
-fn receive_midi(seq: Seq, source: Addr, dest: Addr, sender: &mut MidiSender) -> alsa::Result<()> {
     let mut input = seq.input();
     loop {
         match input.event_input() {
             Ok(event) if event.get_type() == EventType::PortUnsubscribed => {
                 if event
                     .get_data::<Connect>()
-                    .is_some_and(|link| link.sender == source && link.dest == dest)
+                    .is_some_and(|link| link.sender == source && link.dest == destination)
                 {
                     return Ok(());
                 }
             }
             Ok(event) if event.get_source() == source => {
-                if let Some(message) = decode(&event) {
+                if let Some(message) = midi_device::decode(&event, channel) {
                     sender.send(Instant::now(), message);
                 }
             }
             Ok(_) => {}
-            Err(error) if error.errno() == libc::EAGAIN => {
-                std::thread::sleep(Duration::from_millis(1));
-            }
+            Err(error) if error.errno() == libc::EAGAIN => match poll::poll(&mut poll_fds, -1) {
+                Ok(_) => {
+                    if descriptors
+                        .revents(&poll_fds)?
+                        .intersects(Flags::ERR | Flags::HUP | Flags::NVAL)
+                    {
+                        return Err(alsa::Error::new("MIDI input disconnected", libc::ENODEV));
+                    }
+                }
+                Err(error) if error.errno() == libc::EINTR => {}
+                Err(error) => return Err(error),
+            },
             Err(error) if error.errno() == libc::ENOSPC => {
                 sender.overflow.store(true, Ordering::Release);
             }
@@ -351,19 +177,24 @@ fn receive_midi(seq: Seq, source: Addr, dest: Addr, sender: &mut MidiSender) -> 
     }
 }
 
-fn read_midi(initial: Addr, mut sender: MidiSender, connected: Arc<AtomicBool>) {
-    let mut identity = None;
+fn read_midi(
+    mut selection: InputSelector,
+    channel: u8,
+    mut sender: MidiSender,
+    connected: Arc<AtomicBool>,
+) {
     let mut reported = false;
     loop {
-        match connect_midi(initial, &mut identity) {
-            Ok((seq, source, dest)) => {
+        match midi_device::connect(&mut selection) {
+            Ok(connection) => {
+                let source = connection.source;
                 connected.store(true, Ordering::Relaxed);
                 eprintln!("MIDI connected: {}:{}", source.client, source.port);
-                if let Err(error) = receive_midi(seq, source, dest, &mut sender) {
+                if let Err(error) = receive_midi(connection, channel, &mut sender) {
                     eprintln!("ALSA MIDI input interrupted: {error}");
                 }
                 connected.store(false, Ordering::Relaxed);
-                sender.send(Instant::now(), Message::Release);
+                sender.send(Instant::now(), Message::InputReset);
                 eprintln!("MIDI disconnected; waiting for input");
                 reported = true;
             }
@@ -377,99 +208,300 @@ fn read_midi(initial: Addr, mut sender: MidiSender, connected: Arc<AtomicBool>) 
     }
 }
 
-fn changed_preset(previous: &mut Vec<u8>, bytes: Vec<u8>) -> Option<std::io::Result<Parameters>> {
+fn changed_preset(previous: &mut Vec<u8>, bytes: Vec<u8>) -> Option<std::io::Result<Patch>> {
     if bytes == *previous {
         return None;
     }
     *previous = bytes;
-    Some(preset::decode(previous))
+    Some(preset::decode_patch(previous))
 }
 
-fn watch_preset(path: PathBuf, initial: Vec<u8>, mut updates: Producer<Parameters>) {
-    let mut previous = initial;
+struct PresetLink {
+    updates: Consumer<Patch>,
+    saves: Producer<Patch>,
+    save_requested: Arc<AtomicBool>,
+}
+
+impl PresetLink {
+    fn start(path: PathBuf, bytes: Vec<u8>) -> std::io::Result<Self> {
+        let (updates, receive_updates) = RingBuffer::new(1);
+        let (saves, receive_saves) = RingBuffer::new(1);
+        let save_requested = Arc::new(AtomicBool::new(false));
+        signal_hook::flag::register(libc::SIGUSR1, Arc::clone(&save_requested))?;
+        eprintln!("Save current preset: kill -USR1 {}", std::process::id());
+        std::thread::spawn(move || watch_preset(path, bytes, updates, receive_saves));
+        Ok(Self {
+            updates: receive_updates,
+            saves,
+            save_requested,
+        })
+    }
+
+    fn service(&mut self, synth: &mut PolySynth, output: &mut OutputStage) {
+        if let Ok(patch) = self.updates.pop() {
+            synth.set_parameters(patch.parameters);
+            output.set(patch.output);
+        }
+        if self.save_requested.load(Ordering::Relaxed)
+            && self.saves.slots() > 0
+            && self.save_requested.swap(false, Ordering::Relaxed)
+        {
+            let patch = Patch {
+                parameters: synth.parameters(),
+                output: output.parameters,
+            };
+            // This thread is the only producer. Once a slot is free it cannot
+            // become full before this push.
+            let _ = self.saves.push(patch);
+        }
+    }
+}
+
+fn watch_preset(
+    path: PathBuf,
+    mut previous: Vec<u8>,
+    mut updates: Producer<Patch>,
+    mut saves: Consumer<Patch>,
+) {
     let mut pending = None;
     let mut read_failed = false;
-    loop {
-        std::thread::sleep(Duration::from_millis(250));
-        if updates.is_abandoned() {
-            return;
-        }
-        match preset::read(&path) {
-            Ok(bytes) => {
-                read_failed = false;
-                if let Some(change) = changed_preset(&mut previous, bytes) {
-                    pending = match change {
-                        Ok(parameters) => Some(parameters),
-                        Err(error) => {
-                            eprintln!("Ignoring invalid preset {}: {error}", path.display());
-                            None
-                        }
-                    };
+    let mut next_read = Instant::now();
+    while !updates.is_abandoned() {
+        if let Ok(patch) = saves.pop() {
+            match preset::save_patch(&path, patch) {
+                Ok(bytes) => {
+                    previous = bytes;
+                    pending = None;
+                    eprintln!("Saved preset {}", path.display());
                 }
+                Err(error) => eprintln!("Could not save preset {}: {error}", path.display()),
             }
-            Err(error) if !read_failed => {
-                eprintln!("Could not reload preset {}: {error}", path.display());
-                read_failed = true;
-            }
-            Err(_) => {}
         }
-        if let Some(parameters) = pending
-            && updates.push(parameters).is_ok()
+        let now = Instant::now();
+        if now >= next_read {
+            next_read = now + Duration::from_millis(250);
+            match preset::read(&path) {
+                Ok(bytes) => {
+                    read_failed = false;
+                    if let Some(change) = changed_preset(&mut previous, bytes) {
+                        pending = match change {
+                            Ok(patch) => Some(patch),
+                            Err(error) => {
+                                eprintln!("Ignoring invalid preset {}: {error}", path.display());
+                                None
+                            }
+                        };
+                    }
+                }
+                Err(error) if !read_failed => {
+                    eprintln!("Could not reload preset {}: {error}", path.display());
+                    read_failed = true;
+                }
+                Err(_) => {}
+            }
+        }
+        if let Some(patch) = pending
+            && updates.push(patch).is_ok()
         {
             pending = None;
         }
+        std::thread::sleep(Duration::from_millis(25));
     }
 }
 
 fn publish_monitor(
     publisher: &mut Option<Publisher>,
     renderer: &Renderer,
+    output: &OutputStage,
     midi_connected: &AtomicBool,
-    pcm_period: Option<usize>,
+    pcm_config: Option<Config>,
     xruns: u64,
 ) {
     if let Some(publisher) = publisher {
         publisher.publish(Instant::now(), || {
             let status = Status {
-                engine_state: if pcm_period.is_some() {
+                engine_state: if pcm_config.is_some() {
                     EngineState::Running
                 } else {
                     EngineState::WaitingForPcm
                 },
                 midi_connected: midi_connected.load(Ordering::Relaxed),
-                pcm_connected: pcm_period.is_some(),
-                active_voices: if pcm_period.is_some() {
+                pcm_connected: pcm_config.is_some(),
+                active_voices: if pcm_config.is_some() {
                     renderer.synth.active_voice_count()
                 } else {
                     0
                 },
                 xruns,
-                sample_rate_hz: pcm_period.map(|_| SAMPLE_RATE),
-                period_frames: pcm_period,
+                sample_rate_hz: pcm_config.map(|config| config.rate),
+                period_frames: pcm_config.map(|config| config.period),
+                pcm_format: pcm_config.map(|config| config.encoding.name()),
             };
-            (status, renderer.synth.parameters())
+            (status, renderer.synth.parameters(), output.parameters)
         });
     }
 }
 
-fn play(
-    source: &str,
-    device: &str,
-    preset_path: Option<&Path>,
-    enable_monitor: bool,
-) -> Result<(), Box<dyn Error>> {
-    let source = midi_address(source)?;
-    let (mut renderer, sender) = Renderer::new();
-    let mut presets = if let Some(path) = preset_path {
+#[derive(Default)]
+struct OutputOverrides {
+    pan: Option<f32>,
+    gain: Option<f32>,
+    delay_time: Option<f32>,
+    feedback: Option<f32>,
+    mix: Option<f32>,
+}
+
+impl OutputOverrides {
+    fn apply(self, mut parameters: OutputParameters) -> OutputParameters {
+        if let Some(value) = self.pan {
+            parameters.mix.pan = value;
+        }
+        if let Some(value) = self.gain {
+            parameters.mix.gain_db = value;
+        }
+        if let Some(value) = self.delay_time {
+            parameters.delay.time_ms = value;
+            parameters.delay_enabled = true;
+        }
+        if let Some(value) = self.feedback {
+            parameters.delay.feedback = value;
+        }
+        if let Some(value) = self.mix {
+            parameters.delay.mix = value;
+        }
+        parameters
+    }
+}
+
+fn output_cc(message: Message) -> Option<(u8, u8)> {
+    match message {
+        Message::ControlChange {
+            number: number @ (10 | 11 | 16..=19),
+            value,
+        } => Some((number, value)),
+        _ => None,
+    }
+}
+
+struct OutputStage {
+    strip: MixStrip,
+    delay: StereoDelay,
+    parameters: OutputParameters,
+    controls: [(usize, u8, u8); QUEUE_CAPACITY],
+}
+
+impl OutputStage {
+    fn new(rate: u32, parameters: OutputParameters) -> Result<Self, Box<dyn Error>> {
+        let strip = MixStrip::new(rate, parameters.mix)
+            .ok_or("pan must be between -1 and 1 and mix gain between -60 and 12 dB")?;
+        if !parameters.is_valid() {
+            return Err("delay time must be 1–2000 ms, feedback 0–0.95, and mix 0–1".into());
+        }
+        let mut delay_settings = parameters.delay;
+        if !parameters.delay_enabled {
+            delay_settings.mix = 0.0;
+        }
+        let delay = StereoDelay::new(rate, delay_settings)
+            .ok_or("delay time must be 1–2000 ms, feedback 0–0.95, and mix 0–1")?;
+        Ok(Self {
+            strip,
+            delay,
+            parameters,
+            controls: [(0, 0, 0); QUEUE_CAPACITY],
+        })
+    }
+
+    fn set(&mut self, parameters: OutputParameters) {
+        if parameters.mix != self.parameters.mix {
+            self.strip.set(parameters.mix);
+        }
+        if parameters.delay.time_ms != self.parameters.delay.time_ms {
+            self.delay.set_time(parameters.delay.time_ms);
+        }
+        self.delay.set_controls(
+            parameters.delay.feedback,
+            if parameters.delay_enabled {
+                parameters.delay.mix
+            } else {
+                0.0
+            },
+        );
+        self.parameters = parameters;
+    }
+
+    fn apply_control(&mut self, number: u8, value: u8) {
+        let unit = f32::from(value) / 127.0;
+        let mut parameters = self.parameters;
+        match number {
+            10 => {
+                let centered = f32::from(value) - 64.0;
+                parameters.mix.pan = centered / if centered < 0.0 { 64.0 } else { 63.0 };
+            }
+            11 => parameters.mix.gain_db = -60.0 + 60.0 * unit,
+            16 => parameters.delay.time_ms = 1.0 + 1_999.0 * unit,
+            17 => parameters.delay.feedback = 0.95 * unit,
+            18 => parameters.delay.mix = unit,
+            19 => parameters.delay_enabled = value >= 64,
+            _ => return,
+        }
+        self.set(parameters);
+    }
+
+    fn render(
+        &mut self,
+        renderer: &mut Renderer,
+        start: Instant,
+        mono: &mut [f32],
+        stereo: &mut [StereoFrame],
+    ) {
+        let mut count = 0;
+        renderer.render_events(start, mono, |frame, message| {
+            if let Some((number, value)) = output_cc(message) {
+                // The renderer consumes at most QUEUE_CAPACITY events per block.
+                self.controls[count] = (frame, number, value);
+                count += 1;
+            }
+        });
+        let mut cursor = 0;
+        for index in 0..count {
+            let (frame, number, value) = self.controls[index];
+            self.process(&mono[cursor..frame], &mut stereo[cursor..frame]);
+            self.apply_control(number, value);
+            cursor = frame;
+        }
+        self.process(&mono[cursor..], &mut stereo[cursor..]);
+    }
+
+    fn process(&mut self, mono: &[f32], stereo: &mut [StereoFrame]) {
+        stereo.fill([0.0; 2]);
+        self.strip.mix_mono(mono, stereo);
+        self.delay.process(stereo);
+        effects::limit_peaks(stereo);
+    }
+
+    fn reset(&mut self) {
+        self.delay.clear();
+    }
+}
+
+fn play(source: InputSelector, device: &str, options: Options<'_>) -> Result<(), Box<dyn Error>> {
+    let Options {
+        settings,
+        preset_path,
+        monitor: enable_monitor,
+        midi_channel,
+        output,
+    } = options;
+    let (mut renderer, sender) = Renderer::new(settings.rate);
+    let (patch, mut presets) = if let Some(path) = preset_path {
         let bytes = preset::read(path)?;
-        renderer.synth.set_parameters(preset::decode(&bytes)?);
-        let (producer, consumer) = RingBuffer::new(1);
-        let path = path.to_owned();
-        std::thread::spawn(move || watch_preset(path, bytes, producer));
-        Some(consumer)
+        let patch = preset::decode_patch(&bytes)?;
+        (patch, Some(PresetLink::start(path.to_owned(), bytes)?))
     } else {
-        None
+        (Patch::default(), None)
     };
+    renderer.synth.set_parameters(patch.parameters);
+    let mut output = OutputStage::new(settings.rate, output.apply(patch.output))?;
     let mut publisher = if enable_monitor {
         let preset_name = preset_path
             .and_then(Path::file_stem)
@@ -480,46 +512,76 @@ fn play(
     };
     let midi_connected = Arc::new(AtomicBool::new(false));
     let input_status = Arc::clone(&midi_connected);
-    std::thread::spawn(move || read_midi(source, sender, input_status));
+    std::thread::spawn(move || read_midi(source, midi_channel.unwrap_or(0), sender, input_status));
 
     let mut xruns = 0;
     let mut reopening = false;
     let mut unavailable_reported = false;
     loop {
-        let (pcm, period, buffer) = match open_pcm(device) {
+        if let Some(presets) = &mut presets {
+            presets.service(&mut renderer.synth, &mut output);
+        }
+        let (pcm, config) = match pcm_output::open(device, settings) {
             Ok(opened) => opened,
             Err(error) if device_unavailable(&error) => {
                 if !unavailable_reported {
                     eprintln!("Waiting for PCM {device}: {error}");
                     unavailable_reported = true;
                 }
-                publish_monitor(&mut publisher, &renderer, &midi_connected, None, xruns);
+                publish_monitor(
+                    &mut publisher,
+                    &renderer,
+                    &output,
+                    &midi_connected,
+                    None,
+                    xruns,
+                );
                 std::thread::sleep(RECONNECT_DELAY);
                 continue;
             }
-            Err(error) => return Err(error.into()),
+            Err(error) => {
+                return Err(format!(
+                    "PCM {device} cannot open at {} Hz {}: {error}",
+                    settings.rate,
+                    settings.encoding.name()
+                )
+                .into());
+            }
         };
         unavailable_reported = false;
-        let io = pcm.io_i16()?;
+        let Config {
+            rate,
+            period,
+            buffer,
+            encoding,
+        } = config;
+        let io = pcm.io_bytes();
         eprintln!(
-            "PCM {device}: {SAMPLE_RATE} Hz stereo, {period} frames/period, {buffer} frames/buffer"
+            "PCM {device}: {rate} Hz {} stereo, {period} frames/period, {buffer} frames/buffer",
+            encoding.name()
         );
-        let lookback = Duration::from_secs_f64(period as f64 / f64::from(SAMPLE_RATE));
+        let lookback = Duration::from_secs_f64(period as f64 / f64::from(rate));
         let mut mono = vec![0.0; period];
-        let mut stereo = vec![0; period * CHANNELS];
+        let mut stereo = vec![[0.0; 2]; period];
+        let mut bytes = vec![0; period * encoding.frame_bytes()];
         if reopening {
             renderer.restart_pcm(Instant::now());
+            output.reset();
         }
-        let mut result = write_block(&pcm, &io, &stereo, &mut xruns);
+        let mut result = write_block(&pcm, &io, &bytes, encoding, &mut xruns);
         while result.is_ok() {
-            if let Some(updates) = &mut presets
-                && let Ok(parameters) = updates.pop()
-            {
-                renderer.synth.set_parameters(parameters);
+            if let Some(presets) = &mut presets {
+                presets.service(&mut renderer.synth, &mut output);
             }
-            renderer.render(Instant::now() - lookback, &mut mono, &mut stereo);
+            output.render(
+                &mut renderer,
+                Instant::now() - lookback,
+                &mut mono,
+                &mut stereo,
+            );
+            encoding.stereo_frames(&stereo, &mut bytes);
             let previous_xruns = xruns;
-            result = write_block(&pcm, &io, &stereo, &mut xruns);
+            result = write_block(&pcm, &io, &bytes, encoding, &mut xruns);
             if xruns != previous_xruns {
                 eprintln!("PCM xruns since launch: {xruns}");
             }
@@ -527,8 +589,9 @@ fn play(
                 publish_monitor(
                     &mut publisher,
                     &renderer,
+                    &output,
                     &midi_connected,
-                    Some(period),
+                    Some(config),
                     xruns,
                 );
             }
@@ -541,19 +604,20 @@ fn play(
             reopening = true;
             drop(io);
             drop(pcm);
-            publish_monitor(&mut publisher, &renderer, &midi_connected, None, xruns);
+            publish_monitor(
+                &mut publisher,
+                &renderer,
+                &output,
+                &midi_connected,
+                None,
+                xruns,
+            );
             std::thread::sleep(RECONNECT_DELAY);
         }
     }
 }
 
-fn simulated_note(
-    sender: &mut MidiSender,
-    start: Instant,
-    frame: u32,
-    kind: EventType,
-    velocity: u8,
-) {
+fn simulated_note(sender: &mut MidiSender, at: Instant, kind: EventType, velocity: u8) {
     let event = Event::new(
         kind,
         &EvNote {
@@ -564,67 +628,94 @@ fn simulated_note(
             duration: 0,
         },
     );
-    // Round up to the first nanosecond represented by the target sample frame.
-    let nanos = (u64::from(frame) * 1_000_000_000).div_ceil(u64::from(SAMPLE_RATE));
-    sender.send(start + Duration::from_nanos(nanos), decode(&event).unwrap());
+    sender.send(at, midi_device::decode(&event, 0).unwrap());
 }
 
-fn simulate() -> Result<(), Box<dyn Error>> {
-    let (pcm, period, _) = open_pcm("null")?;
-    let io = pcm.io_i16()?;
+fn simulate(options: Options<'_>) -> Result<(), Box<dyn Error>> {
+    let settings = options.settings;
+    let mut output = OutputStage::new(
+        settings.rate,
+        options.output.apply(OutputParameters::default()),
+    )?;
+    let (pcm, config) = pcm_output::open("null", settings)?;
+    let Config {
+        rate,
+        period,
+        encoding,
+        ..
+    } = config;
+    let io = pcm.io_bytes();
     let mut xruns = 0;
 
+    let offset =
+        |frame| Duration::from_nanos((frame as u64 * 1_000_000_000).div_ceil(u64::from(rate)));
+    let scale = |frames: usize| (frames * rate as usize).div_ceil(48_000);
+    let attack_at = scale(32);
+    let release_at = scale(400);
+    let fade = scale(240);
+    let mut pcm_bytes = vec![0; period * encoding.frame_bytes()];
+    let mut stereo_frames = vec![[0.0; 2]; period];
+
     for release in [EventType::Noteoff, EventType::Noteon] {
-        let (mut renderer, mut sender) = Renderer::new();
+        output.reset();
+        let (mut renderer, mut sender) = Renderer::new(rate);
         let start = Instant::now();
-        simulated_note(&mut sender, start, 32, EventType::Noteon, 127);
-        simulated_note(&mut sender, start, 400, release, 0);
-        let frames = 768_usize.div_ceil(period) * period;
-        let mut mono = vec![0.0; period];
-        let mut stereo = vec![0; frames * CHANNELS];
-        for (index, block) in stereo.chunks_exact_mut(period * CHANNELS).enumerate() {
-            let nanos =
-                (index as u64 * period as u64 * 1_000_000_000).div_ceil(u64::from(SAMPLE_RATE));
-            renderer.render(start + Duration::from_nanos(nanos), &mut mono, block);
-            write_block(&pcm, &io, block, &mut xruns)?;
+        simulated_note(
+            &mut sender,
+            start + offset(attack_at),
+            EventType::Noteon,
+            127,
+        );
+        simulated_note(&mut sender, start + offset(release_at), release, 0);
+        let frames = scale(768).div_ceil(period) * period;
+        let mut mono = vec![0.0; frames];
+        for (index, block) in mono.chunks_exact_mut(period).enumerate() {
+            output.render(
+                &mut renderer,
+                start + offset(index * period),
+                block,
+                &mut stereo_frames,
+            );
+            encoding.stereo_frames(&stereo_frames, &mut pcm_bytes);
+            write_block(&pcm, &io, &pcm_bytes, encoding, &mut xruns)?;
         }
-        if stereo[..33 * CHANNELS].iter().any(|&sample| sample != 0)
-            || stereo[33 * CHANNELS] == 0
-            || stereo[638 * CHANNELS] == 0
-            || stereo[639 * CHANNELS..].iter().any(|&sample| sample != 0)
-            || stereo
-                .as_chunks::<CHANNELS>()
-                .0
-                .iter()
-                .any(|frame| frame[0] != frame[1])
+        let quiet_at = release_at + fade - 1;
+        if mono[..=attack_at].iter().any(|&sample| sample != 0.0)
+            || mono[attack_at + 1] == 0.0
+            || mono[quiet_at - 1] == 0.0
+            || mono[quiet_at..].iter().any(|&sample| sample != 0.0)
         {
-            return Err("unexpected onset, release or stereo PCM samples".into());
+            return Err("unexpected MIDI onset or release timing".into());
         }
     }
 
-    let (mut renderer, mut sender) = Renderer::new();
+    let (mut renderer, mut sender) = Renderer::new(rate);
     let start = Instant::now();
-    simulated_note(&mut sender, start, 0, EventType::Noteon, 127);
-    let mut mono = [0.0; 512];
-    let mut stereo = [0; 512 * CHANNELS];
-    renderer.render(start, &mut mono, &mut stereo);
+    simulated_note(&mut sender, start, EventType::Noteon, 127);
+    let mut mono = vec![0.0; scale(512)];
+    output.reset();
+    stereo_frames.resize(mono.len(), [0.0; 2]);
+    pcm_bytes.resize(mono.len() * encoding.frame_bytes(), 0);
+    output.render(&mut renderer, start, &mut mono, &mut stereo_frames);
     for _ in 0..QUEUE_CAPACITY {
-        simulated_note(&mut sender, start, 0, EventType::Noteon, 127);
+        simulated_note(&mut sender, start, EventType::Noteon, 127);
     }
-    simulated_note(&mut sender, start, 0, EventType::Noteoff, 0);
-    renderer.render(start, &mut mono, &mut stereo);
-    if !stereo[..239 * CHANNELS].iter().any(|&sample| sample != 0)
-        || stereo[239 * CHANNELS..].iter().any(|&sample| sample != 0)
+    simulated_note(&mut sender, start, EventType::Noteoff, 0);
+    output.render(&mut renderer, start, &mut mono, &mut stereo_frames);
+    if !mono[..fade - 1].iter().any(|&sample| sample != 0.0)
+        || mono[fade - 1..].iter().any(|&sample| sample != 0.0)
     {
         return Err("queue overflow did not release the active note".into());
     }
-    write_block(&pcm, &io, &stereo, &mut xruns)?;
-    simulated_note(&mut sender, start, 0, EventType::Noteon, 127);
-    renderer.render(start, &mut mono, &mut stereo);
-    if !stereo.iter().any(|&sample| sample != 0) {
+    encoding.stereo_frames(&stereo_frames, &mut pcm_bytes);
+    write_block(&pcm, &io, &pcm_bytes, encoding, &mut xruns)?;
+    simulated_note(&mut sender, start, EventType::Noteon, 127);
+    output.render(&mut renderer, start, &mut mono, &mut stereo_frames);
+    if !mono.iter().any(|&sample| sample != 0.0) {
         return Err("MIDI input did not resume after queue overflow".into());
     }
-    write_block(&pcm, &io, &stereo, &mut xruns)?;
+    encoding.stereo_frames(&stereo_frames, &mut pcm_bytes);
+    write_block(&pcm, &io, &pcm_bytes, encoding, &mut xruns)?;
     let gain_change = Event::new(
         EventType::Controller,
         &EvCtrl {
@@ -635,56 +726,162 @@ fn simulate() -> Result<(), Box<dyn Error>> {
     );
     sender.send(
         start,
-        decode(&gain_change).ok_or("gain CC was not decoded")?,
+        midi_device::decode(&gain_change, 0).ok_or("gain CC was not decoded")?,
     );
-    renderer.render(start, &mut mono, &mut stereo);
-    let peak = |samples: &[i16]| {
+    output.render(&mut renderer, start, &mut mono, &mut stereo_frames);
+    let peak = |samples: &[f32]| {
         samples
             .iter()
-            .map(|sample| sample.unsigned_abs())
-            .max()
-            .unwrap_or(0)
+            .map(|sample| sample.abs())
+            .fold(0.0, f32::max)
     };
-    if peak(&stereo[..16 * CHANNELS]) < 1_000
-        || !(1..=10).contains(&peak(&stereo[480 * CHANNELS..]))
-    {
+    if peak(&mono[..scale(16)]) < 0.03 || !(0.00003..=0.0003).contains(&peak(&mono[scale(480)..])) {
         return Err("gain CC did not ramp to -60 dB".into());
     }
-    write_block(&pcm, &io, &stereo, &mut xruns)?;
+    encoding.stereo_frames(&stereo_frames, &mut pcm_bytes);
+    write_block(&pcm, &io, &pcm_bytes, encoding, &mut xruns)?;
     pcm.drain()?;
     println!(
-        "ALSA null: 48 kHz stereo, MIDI onset, both release events, queue overflow, and gain CC verified."
+        "ALSA null: {rate} Hz {} stereo, {period} frames/period; MIDI onset, release, queue overflow, and gain CC verified.",
+        encoding.name()
     );
     Ok(())
 }
 
-const USAGE: &str = "usage: synth <MIDI client:port> <PCM device> [--preset PATH] [--monitor] | synth --save-preset PATH [SOURCE] | synth --simulate";
+const USAGE: &str = "usage: synth <MIDI client:port> <PCM device> or synth --midi-names CLIENT PORT <PCM device> [--preset PATH] [--monitor] [--sample-rate HZ] [--pcm-format s16|s24|s32] [--period-frames N] [--midi-channel N] [--pan VALUE] [--mix-gain-db DB] [--delay-ms MS] [--delay-feedback VALUE] [--delay-mix VALUE] | synth --list-devices | synth --probe-pcm hw:DEVICE | synth --simulate [PCM and effects options] | synth --save-preset PATH [SOURCE]";
+
+#[derive(Default)]
+struct Options<'a> {
+    settings: Settings,
+    preset_path: Option<&'a Path>,
+    monitor: bool,
+    midi_channel: Option<u8>,
+    output: OutputOverrides,
+}
+
+fn parse_options(args: &[String], simulation: bool) -> Result<Options<'_>, Box<dyn Error>> {
+    let mut options = Options::default();
+    let mut sample_rate = None;
+    let mut encoding = None;
+    let (mut pan, mut gain, mut delay_time, mut feedback, mut mix) = (None, None, None, None, None);
+    let mut args = args.iter();
+    while let Some(option) = args.next() {
+        match option.as_str() {
+            "--monitor" if !simulation && !options.monitor => options.monitor = true,
+            "--preset" if !simulation && options.preset_path.is_none() => {
+                options.preset_path = Some(Path::new(args.next().ok_or(USAGE)?));
+            }
+            "--midi-channel" if !simulation && options.midi_channel.is_none() => {
+                let channel = args.next().ok_or(USAGE)?.parse::<u8>()?;
+                if !(1..=16).contains(&channel) {
+                    return Err("MIDI channel must be between 1 and 16".into());
+                }
+                options.midi_channel = Some(channel - 1);
+            }
+            "--sample-rate" if sample_rate.is_none() => {
+                let rate = args.next().ok_or(USAGE)?.parse()?;
+                if !RATES.contains(&rate) {
+                    return Err(format!(
+                        "unsupported sample rate {rate}; supported rates: {RATES:?}"
+                    )
+                    .into());
+                }
+                sample_rate = Some(rate);
+            }
+            "--pcm-format" if encoding.is_none() => {
+                encoding = Some(
+                    Encoding::parse(args.next().ok_or(USAGE)?)
+                        .ok_or("PCM format must be s16, s24, or s32")?,
+                );
+            }
+            "--pan" if pan.is_none() => pan = Some(args.next().ok_or(USAGE)?.parse()?),
+            "--mix-gain-db" if gain.is_none() => gain = Some(args.next().ok_or(USAGE)?.parse()?),
+            "--delay-ms" if delay_time.is_none() => {
+                delay_time = Some(args.next().ok_or(USAGE)?.parse()?)
+            }
+            "--delay-feedback" if feedback.is_none() => {
+                feedback = Some(args.next().ok_or(USAGE)?.parse()?)
+            }
+            "--delay-mix" if mix.is_none() => mix = Some(args.next().ok_or(USAGE)?.parse()?),
+            "--period-frames" if options.settings.period_override.is_none() => {
+                let frames = args.next().ok_or(USAGE)?.parse()?;
+                if !(32..=8192).contains(&frames) {
+                    return Err("period must be between 32 and 8192 frames".into());
+                }
+                options.settings.period_override = Some(frames);
+            }
+            _ => return Err(USAGE.into()),
+        }
+    }
+    options.settings.rate = sample_rate.unwrap_or(options.settings.rate);
+    options.settings.encoding = encoding.unwrap_or(options.settings.encoding);
+    if delay_time.is_none()
+        && options.preset_path.is_none()
+        && (feedback.is_some() || mix.is_some())
+    {
+        return Err("--delay-feedback and --delay-mix require --delay-ms or --preset".into());
+    }
+    options.output = OutputOverrides {
+        pan,
+        gain,
+        delay_time,
+        feedback,
+        mix,
+    };
+    Ok(options)
+}
+
+fn list_devices() -> Result<(), Box<dyn Error>> {
+    let (midi, midi_error) = match midi_device::inputs() {
+        Ok(ports) => (ports, None),
+        Err(error) => (Vec::new(), Some(error.to_string())),
+    };
+    let (playback, pcm_error) = match pcm_output::playback_devices() {
+        Ok(devices) => (devices, None),
+        Err(error) => (Vec::new(), Some(error.to_string())),
+    };
+    let inventory = serde_json::json!({
+        "midi_inputs": midi,
+        "pcm_playback": playback,
+        "midi_error": midi_error,
+        "pcm_error": pcm_error,
+    });
+    println!("{}", serde_json::to_string_pretty(&inventory)?);
+    Ok(())
+}
 
 pub fn run() -> Result<(), Box<dyn Error>> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     match args.as_slice() {
-        [mode] if mode == "--simulate" => simulate(),
+        [mode] if mode == "--list-devices" => list_devices(),
+        [mode, device] if mode == "--probe-pcm" => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&pcm_output::probe_playback(device)?)?
+            );
+            Ok(())
+        }
+        [mode, options @ ..] if mode == "--simulate" => simulate(parse_options(options, true)?),
         [mode, destination] if mode == "--save-preset" => {
-            Ok(preset::save(Path::new(destination), Parameters::default())?)
+            preset::save_patch(Path::new(destination), Patch::default()).map(drop)?;
+            Ok(())
         }
         [mode, destination, source] if mode == "--save-preset" => {
-            let parameters = preset::decode(&preset::read(Path::new(source))?)?;
-            Ok(preset::save(Path::new(destination), parameters)?)
+            let patch = preset::decode_patch(&preset::read(Path::new(source))?)?;
+            preset::save_patch(Path::new(destination), patch).map(drop)?;
+            Ok(())
+        }
+        [mode, client, port, device, options @ ..] if mode == "--midi-names" => {
+            let source = InputSelector::Named(InputName {
+                client: client.clone(),
+                port: port.clone(),
+            });
+            play(source, device, parse_options(options, false)?)
         }
         [source, device, options @ ..] if !source.starts_with('-') => {
-            let (preset_path, monitor) = match options {
-                [] => (None, false),
-                [flag] if flag == "--monitor" => (None, true),
-                [option, path] if option == "--preset" => (Some(Path::new(path)), false),
-                [option, path, flag] if option == "--preset" && flag == "--monitor" => {
-                    (Some(Path::new(path)), true)
-                }
-                [flag, option, path] if flag == "--monitor" && option == "--preset" => {
-                    (Some(Path::new(path)), true)
-                }
-                _ => return Err(USAGE.into()),
-            };
-            play(source, device, preset_path, monitor)
+            let source =
+                InputSelector::address(source).ok_or("expected numeric MIDI client:port")?;
+            play(source, device, parse_options(options, false)?)
         }
         _ => Err(USAGE.into()),
     }
@@ -693,6 +890,28 @@ pub fn run() -> Result<(), Box<dyn Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use raspberry_pi_synth::hardware::pcm::{DEFAULT_RATE, write_pcm};
+    use raspberry_pi_synth::{Parameters, Waveform};
+
+    #[test]
+    fn parses_native_pcm_options_and_rejects_unsupported_rates() {
+        let args = [
+            "--monitor",
+            "--sample-rate",
+            "384000",
+            "--pcm-format",
+            "s24",
+            "--period-frames",
+            "2048",
+        ]
+        .map(String::from);
+        let options = parse_options(&args, false).unwrap();
+        assert!(options.monitor);
+        assert_eq!(options.settings.rate, 384_000);
+        assert_eq!(options.settings.encoding, Encoding::S24);
+        assert_eq!(options.settings.period_override, Some(2048));
+        assert!(parse_options(&["--sample-rate".into(), "384001".into()], false).is_err());
+    }
 
     #[test]
     fn xrun_is_counted_and_unwritten_frames_are_retried() {
@@ -702,6 +921,7 @@ mod tests {
         let samples = [1, 1, 2, 2, 3, 3];
         write_pcm(
             &samples,
+            2,
             &mut xruns,
             |pending| {
                 calls += 1;
@@ -731,6 +951,7 @@ mod tests {
 
         let disconnected = write_pcm(
             &samples,
+            2,
             &mut xruns,
             |_| Err(alsa::Error::new("simulated device removal", libc::ENODEV)),
             |_| panic!("removed PCM must be reopened"),
@@ -746,7 +967,7 @@ mod tests {
         let path = dir.path().join("patch.json");
         preset::save(&path, Parameters::default()).unwrap();
         let mut previous = preset::read(&path).unwrap();
-        let (mut renderer, _) = Renderer::new();
+        let (mut renderer, _) = Renderer::new(DEFAULT_RATE);
         let changed = Parameters {
             waveform: Waveform::Saw,
             gain_db: -12.0,
@@ -756,7 +977,7 @@ mod tests {
         let parameters = changed_preset(&mut previous, preset::read(&path).unwrap())
             .unwrap()
             .unwrap();
-        assert!(renderer.synth.set_parameters(parameters));
+        assert!(renderer.synth.set_parameters(parameters.parameters));
 
         std::fs::write(&path, b"{invalid").unwrap();
         assert!(
@@ -770,46 +991,49 @@ mod tests {
 
     #[test]
     fn midi_release_fades_and_pcm_reopen_ignores_queued_notes() {
-        let (mut renderer, mut sender) = Renderer::new();
+        let (mut renderer, mut sender) = Renderer::new(DEFAULT_RATE);
         let start = Instant::now();
         let mut mono = [0.0; 512];
-        let mut stereo = [0; 512 * CHANNELS];
+        let encoding = Encoding::S16;
+        let mut stereo = vec![0; mono.len() * encoding.frame_bytes()];
         let parameters = Parameters {
             gain_db: -6.0,
             ..renderer.synth.parameters()
         };
         assert!(renderer.synth.set_parameters(parameters));
 
-        simulated_note(&mut sender, start, 0, EventType::Noteon, 127);
-        renderer.render(start, &mut mono, &mut stereo);
-        assert!(stereo.iter().any(|&sample| sample != 0));
+        simulated_note(&mut sender, start, EventType::Noteon, 127);
+        renderer.render(start, &mut mono);
+        assert!(mono.iter().any(|&sample| sample != 0.0));
 
-        sender.send(start, Message::Release);
-        renderer.render(start, &mut mono, &mut stereo);
-        assert!(stereo[..239 * CHANNELS].iter().any(|&sample| sample != 0));
-        assert!(stereo[239 * CHANNELS..].iter().all(|&sample| sample == 0));
+        sender.send(start, Message::InputReset);
+        renderer.render(start, &mut mono);
+        assert!(mono[..239].iter().any(|&sample| sample != 0.0));
+        assert!(mono[239..].iter().all(|&sample| sample == 0.0));
 
-        simulated_note(&mut sender, start, 0, EventType::Noteon, 127);
-        renderer.render(start, &mut mono, &mut stereo);
-        assert!(stereo.iter().any(|&sample| sample != 0));
-        simulated_note(&mut sender, start, 0, EventType::Noteon, 127);
+        simulated_note(&mut sender, start, EventType::Noteon, 127);
+        renderer.render(start, &mut mono);
+        assert!(mono.iter().any(|&sample| sample != 0.0));
+        simulated_note(&mut sender, start, EventType::Noteon, 127);
 
         let mut xruns = 0;
         for reopened in [false, true] {
-            let (pcm, _, _) = open_pcm("null").unwrap();
-            let io = pcm.io_i16().unwrap();
+            let (pcm, _) = pcm_output::open("null", Settings::default()).unwrap();
+            let io = pcm.io_bytes();
             if reopened {
                 let now = start + Duration::from_millis(20);
                 renderer.restart_pcm(now);
-                renderer.render(now, &mut mono, &mut stereo);
-                assert!(stereo.iter().all(|&sample| sample == 0));
+                renderer.render(now, &mut mono);
+                assert!(mono.iter().all(|&sample| sample == 0.0));
                 assert_eq!(renderer.synth.parameters(), parameters);
-                write_block(&pcm, &io, &stereo, &mut xruns).unwrap();
-                simulated_note(&mut sender, now, 0, EventType::Noteon, 127);
-                renderer.render(now, &mut mono, &mut stereo);
-                assert!(stereo.iter().any(|&sample| sample != 0));
+                encoding.stereo(&mono, &mut stereo);
+                write_block(&pcm, &io, &stereo, encoding, &mut xruns).unwrap();
+                simulated_note(&mut sender, now, EventType::Noteon, 127);
+                renderer.render(now, &mut mono);
+                assert!(mono.iter().any(|&sample| sample != 0.0));
             }
-            write_block(&pcm, &io, &stereo, &mut xruns).unwrap();
+            encoding.stereo(&mono, &mut stereo);
+            write_block(&pcm, &io, &stereo, encoding, &mut xruns).unwrap();
             pcm.drain().unwrap();
         }
         assert_eq!(xruns, 0);

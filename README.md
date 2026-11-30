@@ -18,7 +18,7 @@ USB MIDI 鍵盤で演奏し、USB オーディオ機器からステレオ出力�
 | 電源 | Raspberry Pi 公式 27 W USB-C PD 電源。5 V 系で 5 A を供給できる構成とする |
 | 冷却 | Raspberry Pi Active Cooler。USB 機器を接続した状態で低電圧、温度、サーマルスロットリングを確認する |
 | 演奏入力 | USB MIDI クラス準拠の鍵盤またはコントローラー |
-| 音声出力 | USB Audio クラス準拠の機器。48 kHz・2 ch の出力対応を確認し、ライン入力付きのアンプまたはアクティブスピーカーへ接続する |
+| 音声出力 | USB Audio クラス準拠の機器。USB DAC のライン出力をアンプまたはアクティブスピーカーへ接続する。既定は 48 kHz。対応 DAC では最大 384 kHz を選択できる。[PCM 設定と検証手順](docs/docker-testing.md#384-khz-pcm) |
 
 Raspberry Pi 5 のステレオ出力には外付け USB オーディオ機器を使う。本体に 3.5 mm アナログ音声端子はない。
 

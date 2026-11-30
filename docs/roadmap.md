@@ -14,7 +14,12 @@
 | 🟢 [Done] | 3. 8 音ポリフォニーと音色 | 帯域制限した鋸歯状波、ローパス、ADSR、出力ゲイン、ピーク制限を実装。ARM64 Docker で 9 音目のボイス再利用、同音連打、古い Note Off、パラメーター平滑化を確認した。 |
 | 🟢 [Done] | 4. プリセットと復旧処理 | バージョン付き JSON の保存・再読込、MIDI 切断時のフェード、PCM の xrun 計数・復旧と再接続を実装。ARM64 Docker で破損ファイルの拒否、設定保持、模擬 xrun、ALSA `null` の再オープンと無音からの復帰を確認した。 |
 | 🟢 [Done] | 5. 外部参照 API | ループバックの読み取り専用 API を実装。ARM64 Docker で JSON、プリセット再読込の反映、`405`、`503` を確認した。 |
-| ⭕️ [Pending] | 実機での動作と性能 | 手順 2 の後に Pi 5 で単音を演奏し、手順 4 の後に USB の抜き差しを確認する。8 音と連続 CC で 30 分間 xrun 0 件、100 回の発音測定で p95 ≤ 20 ms を目標にする。 参照 API の SSH 接続と演奏への影響も確認する。 |
+| 🟢 [Done] | 6. 高サンプルレート出力 | 音源・MIDI・ALSA・監視 API が最大 384 kHz に対応。ARM64 Docker で 8 レート × 3 形式の ALSA `null` 出力、384 kHz での8音レンダリングと監視 API を確認した。 |
+| 🟢 [Done] | 7. 実機比較スクリプト | 48 kHz と 384 kHz の8音＋CC負荷、xrun・CPU・温度の記録、基準パルスを使った発音遅延の集計を自動化。 [Pi 5 実機比較](docker-testing.md#pi-5-benchmark) |
+| 🟢 [Done] | 8. 音源とデバイス管理の共通ライブラリ | サンプル位置付き MIDI 処理、ピッチベンド、サステインペダル、ALSA の列挙・形式確認・名前指定を実装。 |
+| 🟢 [Done] | 9. 音源ライブラリの拡張 | 再利用可能なステレオミキサー、交差フィードバックディレイ、左右連動のピーク制限を 384 kHz までの PCM 再生経路に接続した。 |
+| 🟢 [Done] | 10. 出力設定のプリセットとライブ制御 | パン、ミックスゲイン、ディレイを v2 プリセットと MIDI CC に接続。v1 読込を保持し、ディレイ時間をバッファ再確保せずに切り替える。 |
+| ⭕️ [Pending] | 実機での動作と性能 | 48 kHz を基準に、384 kHz 対応 USB DAC の `hw:` 出力で実効レート・形式を確認する。各レートで8音＋連続 CC＋監視を30分間動かし、xrun 0 件と発音遅延 p95 ≤ 20 ms を目標にする。384 kHz の初期周期は1024フレーム。必要に応じて2048で再測定する。USB の再接続、SSH のアクセス制限、温度、CPU 負荷も確認する。 |
 | 🔴 [Later] | 操作・出力の拡張 | 物理ノブ、小型表示器、I²S DAC、エフェクト。画面を追加する場合は英語・日本語・简体中文に対応する。 |
 
 ### 外部モニタリング
@@ -38,7 +43,12 @@
 | 🟢 [Done] | 3. Eight voices and sound shaping | Implemented band-limited sawtooth, low-pass filtering, ADSR, output gain, and peak limiting. ARM64 Docker tests verified ninth-note voice stealing, repeated notes, stale Note Off events, and parameter smoothing. |
 | 🟢 [Done] | 4. Presets and recovery | Implemented versioned JSON save and reload, fade on MIDI disconnect, PCM xrun counting and recovery, and reconnection. ARM64 Docker verified rejection of corrupt files, settings retention, simulated xruns, and silent restart after reopening ALSA `null`. |
 | 🟢 [Done] | 5. Remote read API | Implemented the loopback read-only API. ARM64 Docker verified JSON, live preset reload, `405`, and `503` responses. |
-| ⭕️ [Pending] | Hardware and performance | Play a single voice on the Pi 5 after step 2 and verify USB reconnection after step 4. Target zero xruns during 30 minutes with eight voices and continuous CC, and p95 latency ≤ 20 ms across 100 measurements. Verify SSH access to the API and its effect on playback. |
+| 🟢 [Done] | 6. High sample rate output | The engine, MIDI scheduler, ALSA, and monitoring API support up to 384 kHz. ARM64 Docker verified eight rates across three formats on ALSA `null`, plus eight-voice rendering and live monitoring at 384 kHz. |
+| 🟢 [Done] | 7. Hardware comparison script | Automates eight voices plus continuous CC at both rates, metrics capture, and note latency analysis against reference pulses. [Pi 5 comparison](docker-testing.md#pi-5-benchmark) |
+| 🟢 [Done] | 8. Reusable synthesis and device management | Added sample-offset MIDI processing, pitch bend, sustain pedal, and ALSA enumeration, format probing, and selection by name. |
+| 🟢 [Done] | 9. Audio library expansion | Integrated reusable stereo mixing, cross-feedback delay, and linked peak limiting into PCM playback up to 384 kHz. |
+| 🟢 [Done] | 10. Output presets and live controls | Added version 2 presets and MIDI CC for pan, mix gain, and delay, with version 1 reads and allocation-free delay time changes. |
+| ⭕️ [Pending] | Hardware and performance | Use 48 kHz as a baseline and verify the applied rate and format via `hw:` on a 384 kHz USB DAC. Test both rates for 30 minutes with eight voices, continuous CC, and monitoring. Target zero xruns and p95 note latency ≤ 20 ms. Start at 1024 frames at 384 kHz and retest at 2048 if needed. Verify USB reconnection and SSH access restrictions, and record CPU load and temperature. |
 | 🔴 [Later] | Controls and output options | Physical controls, compact display, I²S DAC, and effects. Support English, Japanese, and Simplified Chinese if a UI is added. |
 
 ### Remote monitoring
@@ -62,7 +72,12 @@
 | 🟢 [Done] | 3. 8 音复音与音色 | 已实现带限锯齿波、低通滤波、ADSR、输出增益和峰值限制，并在 ARM64 Docker 中验证第 9 个音符的发音单元复用、同音连击、旧 Note Off 和参数平滑。 |
 | 🟢 [Done] | 4. 预设与故障恢复 | 已实现带版本号的 JSON 保存与重新加载、MIDI 断开时淡出，以及 PCM xrun 计数、恢复和重连。在 ARM64 Docker 中验证了损坏文件被拒绝、当前设置得以保留、模拟 xrun，以及重开 ALSA `null` 后从静音恢复。 |
 | 🟢 [Done] | 5. 远程只读 API | 已实现环回地址上的只读 API。在 ARM64 Docker 中验证了 JSON、预设重新加载及 `405`、`503` 响应。 |
-| ⭕️ [Pending] | 实机与性能 | 第 2 步后在 Pi 5 上验证单音演奏，第 4 步后验证 USB 重连。目标是在 8 音和连续 CC 下运行 30 分钟且无 xrun，100 次起音测量的 p95 延迟 ≤ 20 ms。 验证通过 SSH 访问 API，以及监控对演奏的影响。 |
+| 🟢 [Done] | 6. 高采样率输出 | 引擎、MIDI 调度、ALSA 和监控 API 最高支持 384 kHz。在 ARM64 Docker 中验证了 ALSA `null` 的 8 种采样率与 3 种格式组合，以及 384 kHz 的 8 音渲染和实时监控。 |
+| 🟢 [Done] | 7. 实机对比脚本 | 自动执行两种采样率下的 8 音与持续 CC 负载，记录指标，并根据参考脉冲分析起音延迟。 [Pi 5 实机对比](docker-testing.md#pi-5-benchmark) |
+| 🟢 [Done] | 8. 可复用音源与设备管理 | 已实现采样位置 MIDI 处理、弯音、延音踏板，以及 ALSA 枚举、格式查询和按名称选取。 |
+| 🟢 [Done] | 9. 音频库扩展 | 已将可复用的立体声混音、交叉反馈延迟及联动峰值限制接入最高 384 kHz 的 PCM 播放路径。 |
+| 🟢 [Done] | 10. 输出预设与实时控制 | 已加入声像、混音增益和延迟的 v2 预设与 MIDI CC 控制，兼容 v1 读取，切换延迟时间时无需重新分配缓冲区。 |
+| ⭕️ [Pending] | 实机与性能 | 以 48 kHz 为基准，在支持 384 kHz 的 USB DAC 上通过 `hw:` 确认实际采样率和格式。两个采样率下均以 8 音、连续 CC 和监控运行 30 分钟，目标为零次 xrun、起音延迟 p95 ≤ 20 ms。384 kHz 从 1024 帧开始，必要时用 2048 帧复测。验证 USB 重连及 SSH 访问限制，并记录 CPU 负载和温度。 |
 | 🔴 [Later] | 操作与输出扩展 | 实体旋钮、小型显示屏、I²S DAC 和效果器。若添加界面，支持英语、日语与简体中文。 |
 
 ### 远程监控

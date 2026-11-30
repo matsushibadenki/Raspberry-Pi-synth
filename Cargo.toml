@@ -14,3 +14,4 @@ libc = "0.2"
 rtrb = "0.3"
 getrandom = "0.4"
 tiny_http = "0.12"
+signal-hook = { version = "0.4", default-features = false }

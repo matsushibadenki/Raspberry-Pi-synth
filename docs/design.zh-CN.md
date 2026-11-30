@@ -6,7 +6,7 @@
 
 ## 硬件与操作系统
 
-使用 microSD 安装 64 位 Raspberry Pi OS Lite，使用支持 5 V 档位供电 5 A 的官方 27 W USB-C PD 电源，并安装 Raspberry Pi Active Cooler。键盘和音频设备应符合相应的 USB 类规范。确认音频设备支持 48 kHz 立体声输出，将线路输出连接到功放或有源音箱。Pi 5 机身没有 3.5 mm 模拟音频接口。接齐 USB 外设后检查欠压、温度和过热降频。 [Raspberry Pi 5 硬件文档](https://www.raspberrypi.com/documentation/computers/raspberry-pi.html) · [Raspberry Pi 5 发布公告](https://www.raspberrypi.com/news/introducing-raspberry-pi-5/) · [Raspberry Pi OS](https://www.raspberrypi.com/software/operating-systems/)
+使用 microSD 安装 64 位 Raspberry Pi OS Lite，使用支持 5 V 档位供电 5 A 的官方 27 W USB-C PD 电源，并安装 Raspberry Pi Active Cooler。键盘和音频设备应符合相应的 USB 类规范。确认音频设备支持所选的立体声采样率。默认 48 kHz，最高可选 384 kHz。将线路输出连接到功放或有源音箱。Pi 5 机身没有 3.5 mm 模拟音频接口。接齐 USB 外设后检查欠压、温度和过热降频。 [Raspberry Pi 5 硬件文档](https://www.raspberrypi.com/documentation/computers/raspberry-pi.html) · [Raspberry Pi 5 发布公告](https://www.raspberrypi.com/news/introducing-raspberry-pi-5/) · [Raspberry Pi OS](https://www.raspberrypi.com/software/operating-systems/)
 
 ## MIDI 与音频引擎
 

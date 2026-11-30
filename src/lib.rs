@@ -1,5 +1,12 @@
 //! Hardware-independent synthesis for a mono stream of normalized PCM samples.
 
+pub mod audio;
+pub mod effects;
+mod ramp;
+
+#[cfg(target_os = "linux")]
+pub mod hardware;
+pub mod midi;
 mod poly;
 pub mod preset;
 pub use poly::{Parameters, PolySynth, VOICE_COUNT, Waveform};

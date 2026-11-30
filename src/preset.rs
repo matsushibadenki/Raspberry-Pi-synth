@@ -6,16 +6,38 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-use crate::Parameters;
+use crate::{Parameters, audio::MixSettings, effects::DelaySettings};
 
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 const MAX_BYTES: u64 = 16 * 1024;
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct OutputParameters {
+    pub mix: MixSettings,
+    pub delay_enabled: bool,
+    pub delay: DelaySettings,
+}
+
+impl OutputParameters {
+    pub fn is_valid(self) -> bool {
+        self.mix.is_valid() && self.delay.is_valid()
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Patch {
+    pub parameters: Parameters,
+    pub output: OutputParameters,
+}
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Preset {
     version: u32,
     parameters: Parameters,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    output: Option<OutputParameters>,
 }
 
 /// Reads a bounded preset file so control-thread reloads cannot allocate
@@ -34,21 +56,51 @@ pub fn read(path: &Path) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-/// Validates the schema, version, and every parameter before returning them.
+/// Reads the synthesis parameters from a legacy or current preset.
 pub fn decode(bytes: &[u8]) -> io::Result<Parameters> {
-    let preset: Preset = serde_json::from_slice(bytes)?;
-    if preset.version != VERSION || !preset.parameters.is_valid() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "unsupported preset version or invalid parameters",
-        ));
-    }
-    Ok(preset.parameters)
+    Ok(decode_patch(bytes)?.parameters)
 }
 
-/// Writes a complete preset to a temporary file and atomically replaces the target.
+/// Validates a whole preset before exposing it to the audio thread.
+pub fn decode_patch(bytes: &[u8]) -> io::Result<Patch> {
+    let preset: Preset = serde_json::from_slice(bytes)?;
+    let output = match (preset.version, preset.output) {
+        (1, None) => OutputParameters::default(),
+        (VERSION, Some(output)) => output,
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "unsupported preset version or output schema",
+            ));
+        }
+    };
+    if !preset.parameters.is_valid() || !output.is_valid() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid preset parameters",
+        ));
+    }
+    Ok(Patch {
+        parameters: preset.parameters,
+        output,
+    })
+}
+
+/// Saves synthesis parameters with the default output settings.
 pub fn save(path: &Path, parameters: Parameters) -> io::Result<()> {
-    if !parameters.is_valid() {
+    save_patch(
+        path,
+        Patch {
+            parameters,
+            ..Patch::default()
+        },
+    )
+    .map(drop)
+}
+
+/// Atomically replaces a version 2 preset and returns the exact bytes written.
+pub fn save_patch(path: &Path, patch: Patch) -> io::Result<Vec<u8>> {
+    if !patch.parameters.is_valid() || !patch.output.is_valid() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "invalid preset parameters",
@@ -58,18 +110,17 @@ pub fn save(path: &Path, parameters: Parameters) -> io::Result<()> {
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
+    let mut encoded = serde_json::to_vec_pretty(&Preset {
+        version: VERSION,
+        parameters: patch.parameters,
+        output: Some(patch.output),
+    })?;
+    encoded.push(b'\n');
     let mut temp = tempfile::NamedTempFile::new_in(directory)?;
-    serde_json::to_writer_pretty(
-        &mut temp,
-        &Preset {
-            version: VERSION,
-            parameters,
-        },
-    )?;
-    temp.write_all(b"\n")?;
+    temp.write_all(&encoded)?;
     temp.as_file().sync_all()?;
     temp.persist(path)?;
-    Ok(())
+    Ok(encoded)
 }
 
 #[cfg(test)]
@@ -110,6 +161,7 @@ mod tests {
         for (version, cutoff_hz) in [(2, 350.0), (1, -10.0)] {
             let bytes = serde_json::to_vec(&Preset {
                 version,
+                output: None,
                 parameters: Parameters {
                     cutoff_hz,
                     ..Parameters::default()

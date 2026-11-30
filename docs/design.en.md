@@ -6,7 +6,7 @@ The proposed MVP is an offline polyphonic instrument. A USB MIDI keyboard contro
 
 ## Hardware and operating system
 
-Use Raspberry Pi OS Lite (64-bit) on microSD with the official 27 W USB-C PD power supply, capable of supplying 5 A at the 5 V profile. Fit a Raspberry Pi Active Cooler. Use class-compliant USB MIDI and USB Audio devices. Verify that the audio device supports 48 kHz stereo output and connect its line outputs to an amplifier or powered speakers. The Pi 5 has no onboard 3.5 mm analog audio jack. Check for undervoltage, high temperatures, and thermal throttling with all USB devices connected. [Raspberry Pi 5 hardware documentation](https://www.raspberrypi.com/documentation/computers/raspberry-pi.html) · [Raspberry Pi 5 announcement](https://www.raspberrypi.com/news/introducing-raspberry-pi-5/) · [Raspberry Pi OS](https://www.raspberrypi.com/software/operating-systems/)
+Use Raspberry Pi OS Lite (64-bit) on microSD with the official 27 W USB-C PD power supply, capable of supplying 5 A at the 5 V profile. Fit a Raspberry Pi Active Cooler. Use class-compliant USB MIDI and USB Audio devices. Use a DAC that supports the selected stereo rate. The default is 48 kHz and the highest selectable rate is 384 kHz. Connect the DAC line outputs to an amplifier or powered speakers. The Pi 5 has no onboard 3.5 mm analog audio jack. Check for undervoltage, high temperatures, and thermal throttling with all USB devices connected. [Raspberry Pi 5 hardware documentation](https://www.raspberrypi.com/documentation/computers/raspberry-pi.html) · [Raspberry Pi 5 announcement](https://www.raspberrypi.com/news/introducing-raspberry-pi-5/) · [Raspberry Pi OS](https://www.raspberrypi.com/software/operating-systems/)
 
 ## MIDI and audio engine
 

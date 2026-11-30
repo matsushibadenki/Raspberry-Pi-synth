@@ -1,3 +1,4 @@
+use crate::ramp::Ramp;
 use serde::{Deserialize, Serialize};
 use std::f32::consts::{PI, TAU};
 
@@ -7,6 +8,7 @@ const SAW_TABLES: usize = 10;
 const LIMIT: f32 = 0.95;
 const KNEE: f32 = 0.8;
 const HEADROOM: f32 = 0.25;
+const BEND_SEMITONES: f32 = 2.0;
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -52,45 +54,6 @@ impl Parameters {
     }
 }
 
-#[derive(Clone, Copy)]
-struct Ramp {
-    value: f32,
-    target: f32,
-    step: f32,
-    remaining: u32,
-}
-
-impl Ramp {
-    fn new(value: f32) -> Self {
-        Self {
-            value,
-            target: value,
-            step: 0.0,
-            remaining: 0,
-        }
-    }
-
-    fn set(&mut self, target: f32, frames: u32) {
-        if self.target != target {
-            self.target = target;
-            self.step = (target - self.value) / frames as f32;
-            self.remaining = frames;
-        }
-    }
-
-    fn tick(&mut self) -> f32 {
-        if self.remaining > 0 {
-            self.remaining -= 1;
-            self.value = if self.remaining == 0 {
-                self.target
-            } else {
-                self.value + self.step
-            };
-        }
-        self.value
-    }
-}
-
 #[derive(Clone, Copy, Default)]
 struct NoteOrder {
     on: u64,
@@ -124,6 +87,7 @@ struct Voice {
     step: f32,
     saw_table: usize,
     velocity: f32,
+    pedal_held: bool,
     envelope: Envelope,
     level: f32,
     filtered: f32,
@@ -213,12 +177,15 @@ pub struct PolySynth {
     voices: [VoiceSlot; VOICE_COUNT],
     notes: [NoteOrder; 128],
     order: u64,
+    sine_table: [f32; TABLE_SIZE],
     saw_tables: Vec<f32>,
     parameters: Parameters,
     filter: Ramp,
     gain: Ramp,
     sustain: Ramp,
     saw_mix: Ramp,
+    pitch_ratio: Ramp,
+    sustain_pedal: bool,
     attack_frames: u32,
     decay_frames: u32,
     release_frames: u32,
@@ -242,12 +209,15 @@ impl PolySynth {
             }),
             notes: [NoteOrder::default(); 128],
             order: 0,
+            sine_table: std::array::from_fn(|frame| (TAU * frame as f32 / TABLE_SIZE as f32).sin()),
             saw_tables: make_saw_tables(),
             parameters,
             filter: Ramp::new(Self::filter_coefficient(sample_rate, parameters.cutoff_hz)),
             gain: Ramp::new(1.0),
             sustain: Ramp::new(parameters.sustain),
             saw_mix: Ramp::new(0.0),
+            pitch_ratio: Ramp::new(1.0),
+            sustain_pedal: false,
             attack_frames: Self::frames(sample_rate, parameters.attack_ms),
             decay_frames: Self::frames(sample_rate, parameters.decay_ms),
             release_frames: Self::frames(sample_rate, parameters.release_ms),
@@ -334,8 +304,9 @@ impl PolySynth {
         let note_id = tracker.on;
         tracker.on += 1;
         self.order += 1;
-        // The highest table harmonic stays below Nyquist for this note.
-        let harmonic_limit = (0.499 / step)
+        // Reserve the full positive bend range when choosing the wavetable.
+        let max_bent_step = step * 2.0_f32.powf(BEND_SEMITONES / 12.0);
+        let harmonic_limit = (0.499 / max_bent_step)
             .floor()
             .clamp(1.0, (1 << (SAW_TABLES - 1)) as f32) as usize;
         slot.voice = Some(Voice {
@@ -346,6 +317,7 @@ impl PolySynth {
             step,
             saw_table: harmonic_limit.ilog2() as usize,
             velocity: f32::from(velocity) / 127.0,
+            pedal_held: false,
             envelope: Envelope::Attack {
                 frame: 0,
                 total: self.attack_frames,
@@ -374,20 +346,77 @@ impl PolySynth {
             .find(|voice| {
                 voice.note == note
                     && voice.note_id == note_id
+                    && !voice.pedal_held
                     && !matches!(voice.envelope, Envelope::Release { .. })
             })
         {
-            self.order += 1;
-            voice.release(self.release_frames, self.order);
+            if self.sustain_pedal {
+                voice.pedal_held = true;
+            } else {
+                self.order += 1;
+                voice.release(self.release_frames, self.order);
+            }
+        }
+    }
+
+    /// Changes pitch by up to two semitones with a 5 ms ramp.
+    pub fn pitch_bend(&mut self, position: i16) {
+        let position = position.clamp(-8192, 8191);
+        let full_scale = if position < 0 { 8192.0 } else { 8191.0 };
+        let semitones = BEND_SEMITONES * f32::from(position) / full_scale;
+        self.pitch_ratio
+            .set(2.0_f32.powf(semitones / 12.0), self.fade_frames);
+    }
+
+    /// Keeps released keys sounding until the pedal rises.
+    pub fn set_sustain_pedal(&mut self, down: bool) {
+        if self.sustain_pedal == down {
+            return;
+        }
+        self.sustain_pedal = down;
+        if !down {
+            for voice in self
+                .voices
+                .iter_mut()
+                .filter_map(|slot| slot.voice.as_mut())
+            {
+                if voice.pedal_held {
+                    voice.pedal_held = false;
+                    self.order += 1;
+                    voice.release(self.release_frames, self.order);
+                }
+            }
+        }
+    }
+
+    /// Releases all keys, honoring the sustain pedal and patch release time.
+    pub fn all_notes_off(&mut self) {
+        self.notes.fill(NoteOrder::default());
+        for voice in self
+            .voices
+            .iter_mut()
+            .filter_map(|slot| slot.voice.as_mut())
+        {
+            if !matches!(voice.envelope, Envelope::Release { .. }) {
+                if self.sustain_pedal {
+                    voice.pedal_held = true;
+                } else {
+                    self.order += 1;
+                    voice.release(self.release_frames, self.order);
+                }
+            }
         }
     }
 
     /// Clears outstanding notes and fades all voices after input loss.
     pub fn release(&mut self) {
+        self.sustain_pedal = false;
+        self.pitch_bend(0);
         self.notes.fill(NoteOrder::default());
         self.order += 1;
         for slot in &mut self.voices {
             if let Some(voice) = &mut slot.voice {
+                voice.pedal_held = false;
                 voice.release(self.fade_frames, self.order);
             }
         }
@@ -395,6 +424,13 @@ impl PolySynth {
 
     /// Clears all voices and tails immediately when there is no PCM stream.
     pub fn reset_voices(&mut self) {
+        self.sustain_pedal = false;
+        self.pitch_ratio = Ramp::new(1.0);
+        self.all_sound_off();
+    }
+
+    /// Silences all voices immediately, preserving controller positions.
+    pub fn all_sound_off(&mut self) {
         self.notes.fill(NoteOrder::default());
         for slot in &mut self.voices {
             slot.voice = None;
@@ -409,6 +445,7 @@ impl PolySynth {
             let gain = self.gain.tick();
             let sustain = self.sustain.tick();
             let saw_mix = self.saw_mix.tick();
+            let pitch_ratio = self.pitch_ratio.tick();
             let mut mixed = 0.0;
             for slot in &mut self.voices {
                 mixed += slot.tail.tick();
@@ -421,14 +458,14 @@ impl PolySynth {
                 }
                 let mut signal = 0.0;
                 if saw_mix < 1.0 {
-                    signal += (1.0 - saw_mix) * (TAU * voice.phase).sin();
+                    signal += (1.0 - saw_mix) * lookup(&self.sine_table, voice.phase);
                 }
                 if saw_mix > 0.0 {
                     let offset = voice.saw_table * TABLE_SIZE;
                     signal += saw_mix
                         * lookup(&self.saw_tables[offset..offset + TABLE_SIZE], voice.phase);
                 }
-                voice.phase += voice.step;
+                voice.phase += (voice.step * pitch_ratio).min(0.499_999);
                 if voice.phase >= 1.0 {
                     voice.phase -= 1.0;
                 }
@@ -609,6 +646,36 @@ mod tests {
             synth.note_off(69);
         }
         synth.render(&mut [0.0; 1_439]);
+        assert_eq!(synth.active_voice_count(), VOICE_COUNT);
+        synth.render(&mut pcm[..1]);
+        assert_eq!(synth.active_voice_count(), 0);
+        assert_eq!(pcm[0], 0.0);
+    }
+
+    #[test]
+    fn renders_eight_voices_at_384_khz_with_correct_pitch_and_release() {
+        let rate = 384_000;
+        let mut synth = PolySynth::new(rate).unwrap();
+        for _ in 0..VOICE_COUNT {
+            synth.note_on(69, 127);
+        }
+        let mut pcm = vec![0.0; rate as usize / 10];
+        synth.render(&mut pcm);
+        let mut crossings = pcm
+            .windows(2)
+            .enumerate()
+            .filter_map(|(frame, pair)| (pair[0] < 0.0 && pair[1] >= 0.0).then_some(frame));
+        let first = crossings.next().unwrap();
+        let (periods, last) = crossings.fold((0, first), |(count, _), frame| (count + 1, frame));
+        let frequency = f64::from(rate) * f64::from(periods) / (last - first) as f64;
+        assert!((frequency - 440.0).abs() < 0.05);
+        assert_eq!(synth.active_voice_count(), VOICE_COUNT);
+        assert!(pcm.iter().all(|sample| sample.abs() <= LIMIT));
+
+        for _ in 0..VOICE_COUNT {
+            synth.note_off(69);
+        }
+        synth.render(&mut pcm[..1919]);
         assert_eq!(synth.active_voice_count(), VOICE_COUNT);
         synth.render(&mut pcm[..1]);
         assert_eq!(synth.active_voice_count(), 0);

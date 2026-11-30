@@ -2,7 +2,7 @@ use std::io;
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::time::{Duration, Instant};
 
-use raspberry_pi_synth::Parameters;
+use raspberry_pi_synth::{Parameters, preset::OutputParameters};
 use rtrb::{Consumer, Producer, RingBuffer};
 use serde::Serialize;
 use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
@@ -28,6 +28,7 @@ pub struct Status {
     pub xruns: u64,
     pub sample_rate_hz: Option<u32>,
     pub period_frames: Option<usize>,
+    pub pcm_format: Option<&'static str>,
 }
 
 #[derive(Clone, Copy)]
@@ -36,6 +37,7 @@ struct Snapshot {
     sequence: u64,
     status: Status,
     parameters: Parameters,
+    output: OutputParameters,
 }
 
 #[derive(Serialize)]
@@ -45,6 +47,7 @@ struct SnapshotResponse<'a> {
     age_ms: u128,
     status: Status,
     parameters: Parameters,
+    output: OutputParameters,
     preset_name: Option<&'a str>,
 }
 
@@ -57,7 +60,11 @@ pub struct Publisher {
 impl Publisher {
     /// Called at an audio block boundary. Publishing uses fixed storage and
     /// never waits for the HTTP thread.
-    pub fn publish(&mut self, now: Instant, capture: impl FnOnce() -> (Status, Parameters)) {
+    pub fn publish(
+        &mut self,
+        now: Instant,
+        capture: impl FnOnce() -> (Status, Parameters, OutputParameters),
+    ) {
         if self
             .last_attempt
             .is_some_and(|last| now.duration_since(last) < UPDATE_INTERVAL)
@@ -65,7 +72,7 @@ impl Publisher {
             return;
         }
         self.last_attempt = Some(now);
-        let (status, parameters) = capture();
+        let (status, parameters, output) = capture();
         let sequence = self.sequence + 1;
         if self
             .slot
@@ -74,6 +81,7 @@ impl Publisher {
                 sequence,
                 status,
                 parameters,
+                output,
             })
             .is_ok()
         {
@@ -176,6 +184,7 @@ fn respond(
                 age_ms: age.as_millis(),
                 status: snapshot.status,
                 parameters: snapshot.parameters,
+                output: snapshot.output,
                 preset_name,
             };
             match serde_json::to_string(&payload) {
@@ -258,10 +267,11 @@ mod tests {
             xruns: 3,
             sample_rate_hz: None,
             period_frames: None,
+            pcm_format: None,
         };
         let start = Instant::now();
         publisher.publish(start - Duration::from_secs(4), || {
-            (status, Parameters::default())
+            (status, Parameters::default(), OutputParameters::default())
         });
         let (code, _, body) = get();
         assert_eq!(code, 503);
@@ -272,11 +282,12 @@ mod tests {
         status.pcm_connected = true;
         status.sample_rate_hz = Some(48_000);
         status.period_frames = Some(128);
+        status.pcm_format = Some("S16_LE");
         let parameters = Parameters {
             gain_db: -12.0,
             ..Parameters::default()
         };
-        publisher.publish(start, || (status, parameters));
+        publisher.publish(start, || (status, parameters, OutputParameters::default()));
         publisher.publish(start + Duration::from_millis(1), || {
             panic!("published faster than 1 Hz")
         });
@@ -289,6 +300,7 @@ mod tests {
         assert_eq!(body["status"]["engine_state"], "running");
         assert_eq!(body["status"]["sample_rate_hz"], 48_000);
         assert_eq!(body["status"]["period_frames"], 128);
+        assert_eq!(body["status"]["pcm_format"], "S16_LE");
         assert_eq!(body["status"]["xruns"], 3);
         assert_eq!(body["parameters"]["gain_db"], -12.0);
         assert_eq!(body["preset_name"], "test-patch");
