@@ -19,7 +19,18 @@
 | 🟢 [Done] | 8. 音源とデバイス管理の共通ライブラリ | サンプル位置付き MIDI 処理、ピッチベンド、サステインペダル、ALSA の列挙・形式確認・名前指定を実装。 |
 | 🟢 [Done] | 9. 音源ライブラリの拡張 | 再利用可能なステレオミキサー、交差フィードバックディレイ、左右連動のピーク制限を 384 kHz までの PCM 再生経路に接続した。 |
 | 🟢 [Done] | 10. 出力設定のプリセットとライブ制御 | パン、ミックスゲイン、ディレイを v2 プリセットと MIDI CC に接続。v1 読込を保持し、ディレイ時間をバッファ再確保せずに切り替える。 |
+| 🟢 [Done] | 11. Program Change バンク | 起動時に最大128音色を検証・読み込み、演奏中はボイスを保ったまま同じサンプル位置で音源と出力設定を切り替える。 |
+| 🟢 [Done] | 12. MIDI Bank Select | CC0・CC32 で次のバンク番号を保持し、Program Change で読込済みの音色を適用する。旧ディレクトリ形式はバンク0として利用できる。 |
+| 🟢 [Done] | 13. プリセットバンクの再読み込み | 別スレッドで検証し、有効なバンクだけを交換する。現在の音色を保ち、次の Program Change に適用する。 |
+| 🟢 [Done] | 14. MIDI 2.0 の第1段階 | ALSA raw UMP 受信とバンク付き Program Change を既存のバンクと再生経路に接続した。MIDI 1.0 の入力も利用できる。 |
+| 🟢 [Done] | 15. MIDI 2.0 の第2段階 | 16 bit のベロシティと32 bit の CC・ピッチベンドを音源まで保持し、連続制御を倍精度で計算する。 |
+| 🟢 [Done] | 16. MIDI 2.0 の第3段階 | UMP ルートごとにボイス、CC、ピッチベンド、バンク／プログラムと出力処理を独立させ、共通のステレオ出力に合成する。 |
+| 🟢 [Done] | 17. MIDI 2.0 の第4段階 | `--list-devices` に UMP エンドポイント、対応プロトコル、Function Block、有効なグループを表示する。演奏中の UMP 再接続は MIDI ワーカーで行う。 |
+| 🟢 [Done] | 18. 音源・エフェクトの移植 | Piano F1、Spectral、Strings の DSP と、Synth を参考にしたアナログ音源・コーラス・FDN リバーブを ALSA 経路に接続する。 [起動方法](instruments.md) |
+| ⭕️ [Pending] | 移植音源の実機検証 | Pi 5 で音色を比較し、48 kHz と384 kHz の発音数、xrun、CPU 負荷を測定する。 |
+| 🔴 [Later] | Synth の追加機能 | リングモジュレーター、ルーパー、追加ディレイモード、エフェクトのパッチグラフを移植する。 |
 | ⭕️ [Pending] | 実機での動作と性能 | 48 kHz を基準に、384 kHz 対応 USB DAC の `hw:` 出力で実効レート・形式を確認する。各レートで8音＋連続 CC＋監視を30分間動かし、xrun 0 件と発音遅延 p95 ≤ 20 ms を目標にする。384 kHz の初期周期は1024フレーム。必要に応じて2048で再測定する。USB の再接続、SSH のアクセス制限、温度、CPU 負荷も確認する。 |
+| 🔴 [Later] | MIDI 2.0 | MIDI 2.0 の機器間の相互運用性を拡張する。 [MIDI Association UMP](https://midi.org/universal-midi-packet-ump-and-midi-2-0-protocol-specification) |
 | 🔴 [Later] | 操作・出力の拡張 | 物理ノブ、小型表示器、I²S DAC、エフェクト。画面を追加する場合は英語・日本語・简体中文に対応する。 |
 
 ### 外部モニタリング
@@ -48,7 +59,18 @@
 | 🟢 [Done] | 8. Reusable synthesis and device management | Added sample-offset MIDI processing, pitch bend, sustain pedal, and ALSA enumeration, format probing, and selection by name. |
 | 🟢 [Done] | 9. Audio library expansion | Integrated reusable stereo mixing, cross-feedback delay, and linked peak limiting into PCM playback up to 384 kHz. |
 | 🟢 [Done] | 10. Output presets and live controls | Added version 2 presets and MIDI CC for pan, mix gain, and delay, with version 1 reads and allocation-free delay time changes. |
+| 🟢 [Done] | 11. Program Change bank | Preloads and validates up to 128 patches. Changes synth and output settings at the same sample position while preserving active voices. |
+| 🟢 [Done] | 12. MIDI Bank Select | Latches the next bank with CC0 and CC32, then applies a preloaded patch on Program Change. The original directory layout remains bank 0. |
+| 🟢 [Done] | 13. Live program bank reload | Loads and validates banks on a worker thread. Keeps the current patch and uses the replacement on the next Program Change. |
+| 🟢 [Done] | 14. MIDI 2.0 phase 1 | Connected ALSA raw UMP reception and bank-aware Program Change to the existing banks and playback path. The MIDI 1.0 input remains available. |
+| 🟢 [Done] | 15. MIDI 2.0 phase 2 | Carries 16-bit velocity and 32-bit CC and pitch bend to the engine, with double-precision continuous controls. |
+| 🟢 [Done] | 16. MIDI 2.0 phase 3 | Keeps voices, CC, pitch bend, bank/program selection, and output processing independent per UMP route before the stereo mix. |
+| 🟢 [Done] | 17. MIDI 2.0 phase 4 | Lists UMP endpoints, supported protocols, Function Blocks, and active groups with `--list-devices`. The MIDI worker handles UMP reconnection during playback. |
+| 🟢 [Done] | 18. Instrument and effect ports | Connect the Piano F1, Spectral, and Strings engines and the Synth-derived analog engine, chorus, and FDN reverb to ALSA. [Usage](instruments.md) |
+| ⭕️ [Pending] | Instrument validation on Pi 5 | Compare the sound and measure polyphony, xruns, and CPU load at 48 and 384 kHz. |
+| 🔴 [Later] | Additional Synth features | Port the ring modulator, looper, additional delay modes, and the effects patch graph. |
 | ⭕️ [Pending] | Hardware and performance | Use 48 kHz as a baseline and verify the applied rate and format via `hw:` on a 384 kHz USB DAC. Test both rates for 30 minutes with eight voices, continuous CC, and monitoring. Target zero xruns and p95 note latency ≤ 20 ms. Start at 1024 frames at 384 kHz and retest at 2048 if needed. Verify USB reconnection and SSH access restrictions, and record CPU load and temperature. |
+| 🔴 [Later] | MIDI 2.0 | Extend MIDI 2.0 interoperability across devices. [MIDI Association UMP](https://midi.org/universal-midi-packet-ump-and-midi-2-0-protocol-specification) |
 | 🔴 [Later] | Controls and output options | Physical controls, compact display, I²S DAC, and effects. Support English, Japanese, and Simplified Chinese if a UI is added. |
 
 ### Remote monitoring
@@ -77,7 +99,18 @@
 | 🟢 [Done] | 8. 可复用音源与设备管理 | 已实现采样位置 MIDI 处理、弯音、延音踏板，以及 ALSA 枚举、格式查询和按名称选取。 |
 | 🟢 [Done] | 9. 音频库扩展 | 已将可复用的立体声混音、交叉反馈延迟及联动峰值限制接入最高 384 kHz 的 PCM 播放路径。 |
 | 🟢 [Done] | 10. 输出预设与实时控制 | 已加入声像、混音增益和延迟的 v2 预设与 MIDI CC 控制，兼容 v1 读取，切换延迟时间时无需重新分配缓冲区。 |
+| 🟢 [Done] | 11. Program Change 音色库 | 启动时预载并验证最多 128 个音色，演奏中保留持续发音，在同一采样位置切换音源和输出设置。 |
+| 🟢 [Done] | 12. MIDI Bank Select | 通过 CC0 与 CC32 暂存待选音色库，在 Program Change 时应用预载音色。原目录结构仍作为音色库 0。 |
+| 🟢 [Done] | 13. 音色库热重载 | 在独立线程中验证音色库，仅替换有效数据。保留当前音色，在下一次 Program Change 时使用更新后的音色库。 |
+| 🟢 [Done] | 14. MIDI 2.0 第一阶段 | 已将 ALSA 原始 UMP 接收与带音色库的 Program Change 接入现有音色库及播放路径，并保留 MIDI 1.0 输入。 |
+| 🟢 [Done] | 15. MIDI 2.0 第二阶段 | 将 16 位力度及 32 位 CC 和弯音传递至音源，并以双精度计算连续控制。 |
+| 🟢 [Done] | 16. MIDI 2.0 第三阶段 | 各 UMP 路由独立处理发音、CC、弯音、音色库／程序选择与输出，最终统一混音。 |
+| 🟢 [Done] | 17. MIDI 2.0 第四阶段 | 使用 `--list-devices` 查看 UMP 端点、支持的协议、功能块和有效组。播放期间由 MIDI 工作线程负责 UMP 重连。 |
+| 🟢 [Done] | 18. 移植音源与效果 | 将 Piano F1、Spectral、Strings 音源，以及参考 Synth 的模拟音源、合唱和 FDN 混响接入 ALSA。 [使用说明](instruments.md) |
+| ⭕️ [Pending] | 在 Pi 5 上验证音源 | 对比音色并测量 48 kHz 与 384 kHz 下的复音数、xrun 和 CPU 负荷。 |
+| 🔴 [Later] | Synth 的附加功能 | 移植环形调制器、循环录音器、其他延迟模式和效果连接图。 |
 | ⭕️ [Pending] | 实机与性能 | 以 48 kHz 为基准，在支持 384 kHz 的 USB DAC 上通过 `hw:` 确认实际采样率和格式。两个采样率下均以 8 音、连续 CC 和监控运行 30 分钟，目标为零次 xrun、起音延迟 p95 ≤ 20 ms。384 kHz 从 1024 帧开始，必要时用 2048 帧复测。验证 USB 重连及 SSH 访问限制，并记录 CPU 负载和温度。 |
+| 🔴 [Later] | MIDI 2.0 | 扩展 MIDI 2.0 设备间的互操作性。 [MIDI Association UMP](https://midi.org/universal-midi-packet-ump-and-midi-2-0-protocol-specification) |
 | 🔴 [Later] | 操作与输出扩展 | 实体旋钮、小型显示屏、I²S DAC 和效果器。若添加界面，支持英语、日语与简体中文。 |
 
 ### 远程监控

@@ -40,6 +40,10 @@ USB MIDI → ALSA Sequencer → 有界イベントキュー → Rust 音源 → 
 
 [ALSA PCM リファレンス](https://alsa.alsa-project.org/alsa-doc/alsa-lib/pcm.html) · [ALSA Sequencer リファレンス](https://www.alsa-project.org/alsa-doc/alsa-lib/seq.html)
 
+## 音源とエフェクト
+
+ピアノ、スペクトル合成、弓弦、アナログシンセを `--instrument` で選択できます。 [起動方法と MIDI CC 対応表](docs/instruments.md)
+
 ## 実機検証
 
 1. `aplay -l` と `aconnect -l` で機器を確認する。PCM は 48 kHz・ステレオ・128 フレーム周期・3 周期のバッファを初期値とし、ALSA が実際に受理した値を記録する。128 フレームは約 2.67 ms の処理周期で、演奏時の総遅延は別に測る。

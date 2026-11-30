@@ -8,25 +8,35 @@ use alsa::Direction;
 use alsa::poll::{self, Descriptors, Flags};
 use alsa::seq::{Connect, EvCtrl, EvNote, Event, EventType};
 use raspberry_pi_synth::PolySynth;
-use raspberry_pi_synth::audio::{MixStrip, StereoFrame};
-use raspberry_pi_synth::effects::{self, StereoDelay};
+use raspberry_pi_synth::audio::{LinearGain, MixStrip, StereoFrame};
+use raspberry_pi_synth::effects::{
+    self, DimensionChorus, EffectGraph, EffectRack, SkyReverb, StereoDelay,
+};
 use raspberry_pi_synth::hardware::midi::{
     self as midi_device, Connection, InputName, InputSelector,
 };
 use raspberry_pi_synth::hardware::pcm::{
     self as pcm_output, Config, Encoding, RATES, Settings, device_unavailable, write_block,
 };
-use raspberry_pi_synth::midi::{Block, Message};
-use raspberry_pi_synth::preset::{self, OutputParameters, Patch};
+use raspberry_pi_synth::hardware::ump as ump_device;
+use raspberry_pi_synth::instruments::{InstrumentKind, StereoInstrument};
+use raspberry_pi_synth::midi::{ControlValue, Message};
+use raspberry_pi_synth::preset::{self, OutputParameters, Patch, ProgramAddress};
+use raspberry_pi_synth::ump::RouteAddress;
 use rtrb::{Consumer, Producer, RingBuffer};
 
-use crate::monitor::{self, EngineState, Publisher, Status};
+use crate::bank_reload::LiveProgramBanks;
+use crate::monitor::{self, EngineState, Publisher, RouteStatus, RouteStatuses, Status};
 
 const QUEUE_CAPACITY: usize = 256;
+const MULTI_ROUTE_QUEUE_CAPACITY: usize = 1024;
+const ROUTE_COUNT: usize = RouteAddress::COUNT;
+const UNMAPPED_ROUTE: u16 = u16::MAX;
 const RECONNECT_DELAY: Duration = Duration::from_secs(1);
 
 struct TimedMessage {
     at: Instant,
+    route: u16,
     message: Message,
 }
 
@@ -37,74 +47,318 @@ struct MidiSender {
 
 impl MidiSender {
     fn send(&mut self, at: Instant, message: Message) {
+        self.send_routed(at, 0, message);
+    }
+
+    fn send_routed(&mut self, at: Instant, route: u16, message: Message) {
         // Resume accepting events after the consumer drains and resets.
         if !self.overflow.load(Ordering::Acquire)
-            && self.queue.push(TimedMessage { at, message }).is_err()
+            && self
+                .queue
+                .push(TimedMessage { at, route, message })
+                .is_err()
         {
             self.overflow.store(true, Ordering::Release);
         }
     }
 }
 
+struct Route {
+    address: RouteAddress,
+    synth: PolySynth,
+    instrument: Option<StereoInstrument>,
+    output: OutputStage,
+    cursor: usize,
+    pending_bank: u16,
+    selected_bank: u16,
+    active_program: Option<ProgramAddress>,
+}
+
+impl Route {
+    fn new(
+        address: RouteAddress,
+        rate: u32,
+        patch: Patch,
+        sound: SoundOptions<'_>,
+    ) -> Result<Self, Box<dyn Error>> {
+        let mut synth = match sound.instrument {
+            InstrumentKind::Analog => PolySynth::new_analog(rate),
+            _ => PolySynth::new(rate),
+        }
+        .ok_or("invalid sample rate")?;
+        let instrument = match sound.instrument {
+            InstrumentKind::Basic | InstrumentKind::Analog => None,
+            kind => Some(
+                StereoInstrument::new(kind, rate).ok_or("unsupported instrument sample rate")?,
+            ),
+        };
+        synth.set_parameters(patch.parameters);
+        Ok(Self {
+            address,
+            synth,
+            instrument,
+            output: OutputStage::new(rate, patch.output, sound)?,
+            cursor: 0,
+            pending_bank: 0,
+            selected_bank: 0,
+            active_program: None,
+        })
+    }
+
+    fn apply(&mut self, message: Message, programs: &mut Option<LiveProgramBanks>) {
+        match message {
+            Message::ControlChange { number: 0, value } => {
+                self.pending_bank = (self.pending_bank & 0x7f) | (u16::from(value) << 7);
+            }
+            Message::ControlChange { number: 32, value } => {
+                self.pending_bank = (self.pending_bank & !0x7f) | u16::from(value);
+            }
+            Message::ProgramChange(program) | Message::Midi2ProgramChange { program, .. } => {
+                let bank = match message {
+                    Message::Midi2ProgramChange { bank, .. } => bank.unwrap_or(self.selected_bank),
+                    _ => self.pending_bank,
+                };
+                let address = ProgramAddress { bank, program };
+                if let Some(patch) = programs.as_mut().and_then(|banks| banks.get(address)) {
+                    self.synth.set_parameters(patch.parameters);
+                    self.output.set(patch.output);
+                    self.selected_bank = bank;
+                    if let Message::Midi2ProgramChange { bank: Some(_), .. } = message {
+                        self.pending_bank = bank;
+                    }
+                    self.active_program = Some(address);
+                }
+            }
+            Message::InputReset => {
+                self.pending_bank = self.selected_bank;
+                if let Some(rack) = &mut self.output.rack {
+                    rack.release_controls();
+                }
+                self.apply_instrument_midi(message);
+            }
+            Message::ControlChange {
+                number: number @ (10 | 11 | 16..=19 | 91 | 93 | 102..=106),
+                value,
+            } => {
+                self.output
+                    .apply_control(number, ControlValue::Midi1(value));
+            }
+            Message::Midi2ControlChange {
+                number: number @ (10 | 11 | 16..=19 | 91 | 93 | 102..=106),
+                value,
+            } => {
+                self.output
+                    .apply_control(number, ControlValue::Midi2(value));
+            }
+            message => self.apply_instrument_midi(message),
+        }
+    }
+
+    fn apply_instrument_midi(&mut self, message: Message) {
+        match &mut self.instrument {
+            Some(instrument) => {
+                if matches!(
+                    message,
+                    Message::ControlChange { number: 7, .. }
+                        | Message::Midi2ControlChange { number: 7, .. }
+                ) {
+                    self.synth.apply_midi(message);
+                }
+                instrument.apply_midi(message);
+            }
+            None => self.synth.apply_midi(message),
+        }
+    }
+
+    fn active_voice_count(&self) -> usize {
+        self.instrument.as_ref().map_or_else(
+            || self.synth.active_voice_count(),
+            StereoInstrument::active_voice_count,
+        )
+    }
+
+    fn render_to(
+        &mut self,
+        frame: usize,
+        mono: &mut [f32],
+        scratch: &mut [StereoFrame],
+        mix: &mut [StereoFrame],
+    ) {
+        if frame <= self.cursor {
+            return;
+        }
+        let range = self.cursor..frame;
+        self.cursor = frame;
+        if let Some(instrument) = &mut self.instrument {
+            let output = &mut scratch[range.clone()];
+            instrument.render(output);
+            self.output
+                .process_stereo(output, self.synth.parameters().gain_db);
+            Self::mix_stereo(output, &mut mix[range]);
+            return;
+        }
+        let has_audio = self.synth.has_audio();
+        if !has_audio {
+            self.synth.advance_silence(range.len());
+            if !self.output.delay.has_tail()
+                && self.output.chorus.is_none()
+                && self.output.reverb.is_none()
+                && self
+                    .output
+                    .rack
+                    .as_ref()
+                    .is_none_or(EffectRack::is_passthrough)
+            {
+                self.output.strip.advance_silence(range.len());
+                self.output.delay.advance_silence(range.len());
+                return;
+            }
+        }
+        let input = &mut mono[range.clone()];
+        let output = &mut scratch[range.clone()];
+        if has_audio {
+            self.synth.render(input);
+        } else {
+            input.fill(0.0);
+        }
+        self.output.process(input, output);
+        Self::mix_stereo(output, &mut mix[range]);
+    }
+
+    fn mix_stereo(source: &[StereoFrame], mix: &mut [StereoFrame]) {
+        for (mixed, rendered) in mix.iter_mut().zip(source) {
+            mixed[0] += rendered[0];
+            mixed[1] += rendered[1];
+        }
+    }
+
+    fn patch(&self) -> Patch {
+        Patch {
+            parameters: self.synth.parameters(),
+            output: self.output.parameters,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct SoundOptions<'a> {
+    instrument: InstrumentKind,
+    chorus_mix: Option<f64>,
+    reverb_mix: Option<f64>,
+    graph: Option<&'a EffectGraph>,
+}
+
 struct Renderer {
     queue: Consumer<TimedMessage>,
     overflow: Arc<AtomicBool>,
     pending: Option<TimedMessage>,
-    synth: PolySynth,
+    routes: Vec<Route>,
     sample_rate: u32,
+    queue_capacity: usize,
     accept_after: Option<Instant>,
+    programs: Option<LiveProgramBanks>,
 }
 
 impl Renderer {
-    fn new(sample_rate: u32) -> (Self, MidiSender) {
-        let (producer, consumer) = RingBuffer::new(QUEUE_CAPACITY);
+    fn build(
+        sample_rate: u32,
+        addresses: &[RouteAddress],
+        patch: Patch,
+        sound: SoundOptions<'_>,
+    ) -> Result<(Self, MidiSender), Box<dyn Error>> {
+        if let Some(graph) = sound.graph {
+            graph.check_route_storage(sample_rate, addresses.len())?;
+        }
+        let routes = addresses
+            .iter()
+            .map(|&address| Route::new(address, sample_rate, patch, sound))
+            .collect::<Result<Vec<_>, _>>()?;
+        let queue_capacity = if routes.len() > 1 {
+            MULTI_ROUTE_QUEUE_CAPACITY
+        } else {
+            QUEUE_CAPACITY
+        };
+        let (producer, consumer) = RingBuffer::new(queue_capacity);
         let overflow = Arc::new(AtomicBool::new(false));
-        (
+        Ok((
             Self {
                 queue: consumer,
                 overflow: Arc::clone(&overflow),
                 pending: None,
-                synth: PolySynth::new(sample_rate).unwrap(),
+                routes,
                 sample_rate,
+                queue_capacity,
                 accept_after: None,
+                programs: None,
             },
             MidiSender {
                 queue: producer,
                 overflow,
             },
+        ))
+    }
+
+    #[cfg(test)]
+    fn new(sample_rate: u32) -> (Self, MidiSender) {
+        Self::build(
+            sample_rate,
+            &[RouteAddress::DEFAULT],
+            Patch::default(),
+            SoundOptions::default(),
         )
+        .unwrap()
     }
 
     fn restart_pcm(&mut self, now: Instant) {
-        self.synth.reset_voices();
+        for route in &mut self.routes {
+            route.synth.reset_voices();
+            if let Some(instrument) = &mut route.instrument {
+                instrument.reset();
+            }
+            route.output.reset();
+        }
         self.accept_after = Some(now);
     }
 
     #[cfg(test)]
     fn render(&mut self, start: Instant, mono: &mut [f32]) {
-        self.render_events(start, mono, |_, _| {});
+        let mut scratch = vec![[0.0; 2]; mono.len()];
+        let mut mix = vec![[0.0; 2]; mono.len()];
+        self.render_stereo(start, mono, &mut scratch, &mut mix);
     }
 
-    fn render_events(
+    fn render_stereo(
         &mut self,
         start: Instant,
         mono: &mut [f32],
-        mut on_event: impl FnMut(usize, Message),
+        scratch: &mut [StereoFrame],
+        mix: &mut [StereoFrame],
     ) {
+        if let Some(programs) = &mut self.programs {
+            programs.refresh();
+        }
         if self.overflow.load(Ordering::Acquire) {
             self.pending = None;
-            for _ in 0..QUEUE_CAPACITY {
+            for _ in 0..self.queue_capacity {
                 if self.queue.pop().is_err() {
                     break;
                 }
             }
-            self.synth.apply_midi(Message::InputReset);
+            for route in &mut self.routes {
+                route.apply(Message::InputReset, &mut self.programs);
+            }
             self.overflow.store(false, Ordering::Release);
         }
 
-        let frames = mono.len();
-        let mut block = Block::new(&mut self.synth, mono);
-        // Bound the work even if another thread feeds MIDI continuously.
+        mix.fill([0.0; 2]);
+        if self.routes.len() == 1 {
+            mono.fill(0.0);
+        }
+        for route in &mut self.routes {
+            route.cursor = 0;
+        }
+        let frames = mix.len();
+        // Input is drained once. Other routes do not split at this route's events.
         for _ in 0..QUEUE_CAPACITY {
             let Some(event) = self.pending.take().or_else(|| self.queue.pop().ok()) else {
                 break;
@@ -119,10 +373,21 @@ impl Renderer {
                 self.pending = Some(event);
                 break;
             }
-            block.apply_at(frame as usize, event.message);
-            on_event(block.position(), event.message);
+            let frame = frame as usize;
+            if event.message == Message::InputReset {
+                for route in &mut self.routes {
+                    route.render_to(frame, mono, scratch, mix);
+                    route.apply(event.message, &mut self.programs);
+                }
+            } else if let Some(route) = self.routes.get_mut(usize::from(event.route)) {
+                route.render_to(frame, mono, scratch, mix);
+                route.apply(event.message, &mut self.programs);
+            }
         }
-        block.finish();
+        for route in &mut self.routes {
+            route.render_to(frames, mono, scratch, mix);
+        }
+        effects::limit_peaks(mix);
     }
 }
 
@@ -208,6 +473,44 @@ fn read_midi(
     }
 }
 
+fn read_ump(
+    path: PathBuf,
+    routes: [u16; ROUTE_COUNT],
+    mut sender: MidiSender,
+    connected: Arc<AtomicBool>,
+) {
+    let mut reported = false;
+    loop {
+        match ump_device::Input::open(&path, 0, 0) {
+            Ok(mut input) => {
+                connected.store(true, Ordering::Relaxed);
+                eprintln!("UMP connected: {}", path.display());
+                let result = input.receive_routed(|at, address, message| {
+                    let route = routes[address.index()];
+                    if route != UNMAPPED_ROUTE {
+                        sender.send_routed(at, route, message);
+                    }
+                });
+                connected.store(false, Ordering::Relaxed);
+                sender.send(Instant::now(), Message::InputReset);
+                if let Err(error) = result {
+                    eprintln!(
+                        "UMP input interrupted: {error}; waiting for {}",
+                        path.display()
+                    );
+                }
+                reported = true;
+            }
+            Err(error) if !reported => {
+                eprintln!("Waiting for UMP {}: {error}", path.display());
+                reported = true;
+            }
+            Err(_) => {}
+        }
+        std::thread::sleep(RECONNECT_DELAY);
+    }
+}
+
 fn changed_preset(previous: &mut Vec<u8>, bytes: Vec<u8>) -> Option<std::io::Result<Patch>> {
     if bytes == *previous {
         return None;
@@ -237,19 +540,18 @@ impl PresetLink {
         })
     }
 
-    fn service(&mut self, synth: &mut PolySynth, output: &mut OutputStage) {
+    fn service(&mut self, renderer: &mut Renderer) {
+        let route = &mut renderer.routes[0];
         if let Ok(patch) = self.updates.pop() {
-            synth.set_parameters(patch.parameters);
-            output.set(patch.output);
+            route.synth.set_parameters(patch.parameters);
+            route.active_program = None;
+            route.output.set(patch.output);
         }
         if self.save_requested.load(Ordering::Relaxed)
             && self.saves.slots() > 0
             && self.save_requested.swap(false, Ordering::Relaxed)
         {
-            let patch = Patch {
-                parameters: synth.parameters(),
-                output: output.parameters,
-            };
+            let patch = route.patch();
             // This thread is the only producer. Once a slot is free it cannot
             // become full before this push.
             let _ = self.saves.push(patch);
@@ -312,13 +614,30 @@ fn watch_preset(
 fn publish_monitor(
     publisher: &mut Option<Publisher>,
     renderer: &Renderer,
-    output: &OutputStage,
     midi_connected: &AtomicBool,
     pcm_config: Option<Config>,
     xruns: u64,
 ) {
     if let Some(publisher) = publisher {
         publisher.publish(Instant::now(), || {
+            let primary = &renderer.routes[0];
+            let mut routes = RouteStatuses::default();
+            let mut active_voices = 0;
+            for route in &renderer.routes {
+                let voices = if pcm_config.is_some() {
+                    route.active_voice_count()
+                } else {
+                    0
+                };
+                active_voices += voices;
+                routes.push(RouteStatus {
+                    group: route.address.group(),
+                    channel: route.address.channel() + 1,
+                    active_voices: voices,
+                    bank_number: route.active_program.map(|address| address.bank),
+                    program_number: route.active_program.map(|address| address.program),
+                });
+            }
             let status = Status {
                 engine_state: if pcm_config.is_some() {
                     EngineState::Running
@@ -327,28 +646,30 @@ fn publish_monitor(
                 },
                 midi_connected: midi_connected.load(Ordering::Relaxed),
                 pcm_connected: pcm_config.is_some(),
-                active_voices: if pcm_config.is_some() {
-                    renderer.synth.active_voice_count()
-                } else {
-                    0
-                },
+                active_voices,
                 xruns,
                 sample_rate_hz: pcm_config.map(|config| config.rate),
                 period_frames: pcm_config.map(|config| config.period),
                 pcm_format: pcm_config.map(|config| config.encoding.name()),
             };
-            (status, renderer.synth.parameters(), output.parameters)
+            (
+                status,
+                primary.synth.parameters(),
+                primary.output.parameters,
+                primary.active_program,
+                routes,
+            )
         });
     }
 }
 
 #[derive(Default)]
 struct OutputOverrides {
-    pan: Option<f32>,
-    gain: Option<f32>,
-    delay_time: Option<f32>,
-    feedback: Option<f32>,
-    mix: Option<f32>,
+    pan: Option<f64>,
+    gain: Option<f64>,
+    delay_time: Option<f64>,
+    feedback: Option<f64>,
+    mix: Option<f64>,
 }
 
 impl OutputOverrides {
@@ -373,25 +694,22 @@ impl OutputOverrides {
     }
 }
 
-fn output_cc(message: Message) -> Option<(u8, u8)> {
-    match message {
-        Message::ControlChange {
-            number: number @ (10 | 11 | 16..=19),
-            value,
-        } => Some((number, value)),
-        _ => None,
-    }
-}
-
 struct OutputStage {
     strip: MixStrip,
     delay: StereoDelay,
+    chorus: Option<DimensionChorus>,
+    reverb: Option<SkyReverb>,
+    rack: Option<EffectRack>,
+    instrument_gain: LinearGain,
     parameters: OutputParameters,
-    controls: [(usize, u8, u8); QUEUE_CAPACITY],
 }
 
 impl OutputStage {
-    fn new(rate: u32, parameters: OutputParameters) -> Result<Self, Box<dyn Error>> {
+    fn new(
+        rate: u32,
+        parameters: OutputParameters,
+        sound: SoundOptions<'_>,
+    ) -> Result<Self, Box<dyn Error>> {
         let strip = MixStrip::new(rate, parameters.mix)
             .ok_or("pan must be between -1 and 1 and mix gain between -60 and 12 dB")?;
         if !parameters.is_valid() {
@@ -406,8 +724,21 @@ impl OutputStage {
         Ok(Self {
             strip,
             delay,
+            chorus: sound
+                .chorus_mix
+                .map(|mix| {
+                    DimensionChorus::new(rate, mix).ok_or("chorus mix must be between 0 and 1")
+                })
+                .transpose()?,
+            reverb: sound
+                .reverb_mix
+                .map(|mix| {
+                    SkyReverb::new(rate, mix, 2.2).ok_or("reverb mix must be between 0 and 1")
+                })
+                .transpose()?,
+            rack: sound.graph.map(|graph| graph.prepare(rate)).transpose()?,
+            instrument_gain: LinearGain::new(rate),
             parameters,
-            controls: [(0, 0, 0); QUEUE_CAPACITY],
         })
     }
 
@@ -429,70 +760,115 @@ impl OutputStage {
         self.parameters = parameters;
     }
 
-    fn apply_control(&mut self, number: u8, value: u8) {
-        let unit = f32::from(value) / 127.0;
+    fn apply_control(&mut self, number: u8, value: ControlValue) {
+        if let Some(rack) = &mut self.rack {
+            rack.apply_control(number, value);
+        }
+        let unit = value.unit();
         let mut parameters = self.parameters;
         match number {
-            10 => {
-                let centered = f32::from(value) - 64.0;
-                parameters.mix.pan = centered / if centered < 0.0 { 64.0 } else { 63.0 };
-            }
+            10 => parameters.mix.pan = value.bipolar(),
             11 => parameters.mix.gain_db = -60.0 + 60.0 * unit,
             16 => parameters.delay.time_ms = 1.0 + 1_999.0 * unit,
             17 => parameters.delay.feedback = 0.95 * unit,
             18 => parameters.delay.mix = unit,
-            19 => parameters.delay_enabled = value >= 64,
+            19 => parameters.delay_enabled = value.is_on(),
+            91 => {
+                if let Some(reverb) = &mut self.reverb {
+                    reverb.set_mix(unit);
+                }
+                return;
+            }
+            93 => {
+                if let Some(chorus) = &mut self.chorus {
+                    chorus.set_mix(unit);
+                }
+                return;
+            }
             _ => return,
         }
         self.set(parameters);
     }
 
-    fn render(
-        &mut self,
-        renderer: &mut Renderer,
-        start: Instant,
-        mono: &mut [f32],
-        stereo: &mut [StereoFrame],
-    ) {
-        let mut count = 0;
-        renderer.render_events(start, mono, |frame, message| {
-            if let Some((number, value)) = output_cc(message) {
-                // The renderer consumes at most QUEUE_CAPACITY events per block.
-                self.controls[count] = (frame, number, value);
-                count += 1;
-            }
-        });
-        let mut cursor = 0;
-        for index in 0..count {
-            let (frame, number, value) = self.controls[index];
-            self.process(&mono[cursor..frame], &mut stereo[cursor..frame]);
-            self.apply_control(number, value);
-            cursor = frame;
-        }
-        self.process(&mono[cursor..], &mut stereo[cursor..]);
-    }
-
     fn process(&mut self, mono: &[f32], stereo: &mut [StereoFrame]) {
         stereo.fill([0.0; 2]);
         self.strip.mix_mono(mono, stereo);
+        self.process_effects(stereo);
+    }
+
+    fn process_stereo(&mut self, stereo: &mut [StereoFrame], gain_db: f64) {
+        self.instrument_gain.apply(gain_db, stereo);
+        self.strip.apply_stereo(stereo);
+        self.process_effects(stereo);
+    }
+
+    fn process_effects(&mut self, stereo: &mut [StereoFrame]) {
+        if let Some(chorus) = &mut self.chorus {
+            chorus.process(stereo);
+        }
         self.delay.process(stereo);
-        effects::limit_peaks(stereo);
+        if let Some(reverb) = &mut self.reverb {
+            reverb.process(stereo);
+        }
+        if let Some(rack) = &mut self.rack {
+            rack.process(stereo);
+        }
     }
 
     fn reset(&mut self) {
         self.delay.clear();
+        if let Some(chorus) = &mut self.chorus {
+            chorus.reset();
+        }
+        if let Some(reverb) = &mut self.reverb {
+            reverb.reset();
+        }
+        if let Some(rack) = &mut self.rack {
+            rack.reset();
+        }
     }
 }
 
-fn play(source: InputSelector, device: &str, options: Options<'_>) -> Result<(), Box<dyn Error>> {
+enum MidiSource {
+    Sequencer(InputSelector),
+    Ump(PathBuf),
+}
+
+fn play(source: MidiSource, device: &str, options: Options<'_>) -> Result<(), Box<dyn Error>> {
     let Options {
         settings,
         preset_path,
         monitor: enable_monitor,
         midi_channel,
+        ump_group,
+        ump_routes,
+        program_bank,
+        effect_graph,
         output,
+        sound,
     } = options;
-    let (mut renderer, sender) = Renderer::new(settings.rate);
+    if matches!(&source, MidiSource::Sequencer(_))
+        && (ump_group.is_some() || !ump_routes.is_empty())
+    {
+        return Err("--ump-group and --ump-route require --ump".into());
+    }
+    if !ump_routes.is_empty() && (ump_group.is_some() || midi_channel.is_some()) {
+        return Err("--ump-route cannot be combined with --ump-group or --midi-channel".into());
+    }
+    let channel = midi_channel.unwrap_or(0);
+    let addresses = if ump_routes.is_empty() {
+        vec![RouteAddress::new(ump_group.unwrap_or(0), channel).unwrap()]
+    } else {
+        ump_routes
+    };
+    let mut route_map = [UNMAPPED_ROUTE; ROUTE_COUNT];
+    for (index, address) in addresses.iter().enumerate() {
+        let slot = &mut route_map[address.index()];
+        if *slot != UNMAPPED_ROUTE {
+            return Err("duplicate UMP route".into());
+        }
+        *slot = index as u16;
+    }
     let (patch, mut presets) = if let Some(path) = preset_path {
         let bytes = preset::read(path)?;
         let patch = preset::decode_patch(&bytes)?;
@@ -500,8 +876,17 @@ fn play(source: InputSelector, device: &str, options: Options<'_>) -> Result<(),
     } else {
         (Patch::default(), None)
     };
-    renderer.synth.set_parameters(patch.parameters);
-    let mut output = OutputStage::new(settings.rate, output.apply(patch.output))?;
+    let patch = Patch {
+        output: output.apply(patch.output),
+        ..patch
+    };
+    let graph = effect_graph.map(EffectGraph::load).transpose()?;
+    let sound = SoundOptions {
+        graph: graph.as_ref(),
+        ..sound
+    };
+    let (mut renderer, sender) = Renderer::build(settings.rate, &addresses, patch, sound)?;
+    renderer.programs = program_bank.map(LiveProgramBanks::start).transpose()?;
     let mut publisher = if enable_monitor {
         let preset_name = preset_path
             .and_then(Path::file_stem)
@@ -512,14 +897,20 @@ fn play(source: InputSelector, device: &str, options: Options<'_>) -> Result<(),
     };
     let midi_connected = Arc::new(AtomicBool::new(false));
     let input_status = Arc::clone(&midi_connected);
-    std::thread::spawn(move || read_midi(source, midi_channel.unwrap_or(0), sender, input_status));
+    std::thread::spawn(move || match source {
+        MidiSource::Sequencer(source) => read_midi(source, channel, sender, input_status),
+        MidiSource::Ump(path) => read_ump(path, route_map, sender, input_status),
+    });
 
     let mut xruns = 0;
     let mut reopening = false;
     let mut unavailable_reported = false;
     loop {
+        if let Some(programs) = &mut renderer.programs {
+            programs.refresh();
+        }
         if let Some(presets) = &mut presets {
-            presets.service(&mut renderer.synth, &mut output);
+            presets.service(&mut renderer);
         }
         let (pcm, config) = match pcm_output::open(device, settings) {
             Ok(opened) => opened,
@@ -528,14 +919,7 @@ fn play(source: InputSelector, device: &str, options: Options<'_>) -> Result<(),
                     eprintln!("Waiting for PCM {device}: {error}");
                     unavailable_reported = true;
                 }
-                publish_monitor(
-                    &mut publisher,
-                    &renderer,
-                    &output,
-                    &midi_connected,
-                    None,
-                    xruns,
-                );
+                publish_monitor(&mut publisher, &renderer, &midi_connected, None, xruns);
                 std::thread::sleep(RECONNECT_DELAY);
                 continue;
             }
@@ -563,20 +947,20 @@ fn play(source: InputSelector, device: &str, options: Options<'_>) -> Result<(),
         let lookback = Duration::from_secs_f64(period as f64 / f64::from(rate));
         let mut mono = vec![0.0; period];
         let mut stereo = vec![[0.0; 2]; period];
+        let mut scratch = vec![[0.0; 2]; period];
         let mut bytes = vec![0; period * encoding.frame_bytes()];
         if reopening {
             renderer.restart_pcm(Instant::now());
-            output.reset();
         }
         let mut result = write_block(&pcm, &io, &bytes, encoding, &mut xruns);
         while result.is_ok() {
             if let Some(presets) = &mut presets {
-                presets.service(&mut renderer.synth, &mut output);
+                presets.service(&mut renderer);
             }
-            output.render(
-                &mut renderer,
+            renderer.render_stereo(
                 Instant::now() - lookback,
                 &mut mono,
+                &mut scratch,
                 &mut stereo,
             );
             encoding.stereo_frames(&stereo, &mut bytes);
@@ -589,7 +973,6 @@ fn play(source: InputSelector, device: &str, options: Options<'_>) -> Result<(),
                 publish_monitor(
                     &mut publisher,
                     &renderer,
-                    &output,
                     &midi_connected,
                     Some(config),
                     xruns,
@@ -604,14 +987,7 @@ fn play(source: InputSelector, device: &str, options: Options<'_>) -> Result<(),
             reopening = true;
             drop(io);
             drop(pcm);
-            publish_monitor(
-                &mut publisher,
-                &renderer,
-                &output,
-                &midi_connected,
-                None,
-                xruns,
-            );
+            publish_monitor(&mut publisher, &renderer, &midi_connected, None, xruns);
             std::thread::sleep(RECONNECT_DELAY);
         }
     }
@@ -633,10 +1009,10 @@ fn simulated_note(sender: &mut MidiSender, at: Instant, kind: EventType, velocit
 
 fn simulate(options: Options<'_>) -> Result<(), Box<dyn Error>> {
     let settings = options.settings;
-    let mut output = OutputStage::new(
-        settings.rate,
-        options.output.apply(OutputParameters::default()),
-    )?;
+    let patch = Patch {
+        output: options.output.apply(OutputParameters::default()),
+        ..Patch::default()
+    };
     let (pcm, config) = pcm_output::open("null", settings)?;
     let Config {
         rate,
@@ -655,10 +1031,15 @@ fn simulate(options: Options<'_>) -> Result<(), Box<dyn Error>> {
     let fade = scale(240);
     let mut pcm_bytes = vec![0; period * encoding.frame_bytes()];
     let mut stereo_frames = vec![[0.0; 2]; period];
+    let mut scratch = vec![[0.0; 2]; period];
 
     for release in [EventType::Noteoff, EventType::Noteon] {
-        output.reset();
-        let (mut renderer, mut sender) = Renderer::new(rate);
+        let (mut renderer, mut sender) = Renderer::build(
+            rate,
+            &[RouteAddress::DEFAULT],
+            patch,
+            SoundOptions::default(),
+        )?;
         let start = Instant::now();
         simulated_note(
             &mut sender,
@@ -670,10 +1051,10 @@ fn simulate(options: Options<'_>) -> Result<(), Box<dyn Error>> {
         let frames = scale(768).div_ceil(period) * period;
         let mut mono = vec![0.0; frames];
         for (index, block) in mono.chunks_exact_mut(period).enumerate() {
-            output.render(
-                &mut renderer,
+            renderer.render_stereo(
                 start + offset(index * period),
                 block,
+                &mut scratch,
                 &mut stereo_frames,
             );
             encoding.stereo_frames(&stereo_frames, &mut pcm_bytes);
@@ -689,19 +1070,24 @@ fn simulate(options: Options<'_>) -> Result<(), Box<dyn Error>> {
         }
     }
 
-    let (mut renderer, mut sender) = Renderer::new(rate);
+    let (mut renderer, mut sender) = Renderer::build(
+        rate,
+        &[RouteAddress::DEFAULT],
+        patch,
+        SoundOptions::default(),
+    )?;
     let start = Instant::now();
     simulated_note(&mut sender, start, EventType::Noteon, 127);
     let mut mono = vec![0.0; scale(512)];
-    output.reset();
     stereo_frames.resize(mono.len(), [0.0; 2]);
+    scratch.resize(mono.len(), [0.0; 2]);
     pcm_bytes.resize(mono.len() * encoding.frame_bytes(), 0);
-    output.render(&mut renderer, start, &mut mono, &mut stereo_frames);
+    renderer.render_stereo(start, &mut mono, &mut scratch, &mut stereo_frames);
     for _ in 0..QUEUE_CAPACITY {
         simulated_note(&mut sender, start, EventType::Noteon, 127);
     }
     simulated_note(&mut sender, start, EventType::Noteoff, 0);
-    output.render(&mut renderer, start, &mut mono, &mut stereo_frames);
+    renderer.render_stereo(start, &mut mono, &mut scratch, &mut stereo_frames);
     if !mono[..fade - 1].iter().any(|&sample| sample != 0.0)
         || mono[fade - 1..].iter().any(|&sample| sample != 0.0)
     {
@@ -710,7 +1096,7 @@ fn simulate(options: Options<'_>) -> Result<(), Box<dyn Error>> {
     encoding.stereo_frames(&stereo_frames, &mut pcm_bytes);
     write_block(&pcm, &io, &pcm_bytes, encoding, &mut xruns)?;
     simulated_note(&mut sender, start, EventType::Noteon, 127);
-    output.render(&mut renderer, start, &mut mono, &mut stereo_frames);
+    renderer.render_stereo(start, &mut mono, &mut scratch, &mut stereo_frames);
     if !mono.iter().any(|&sample| sample != 0.0) {
         return Err("MIDI input did not resume after queue overflow".into());
     }
@@ -728,7 +1114,7 @@ fn simulate(options: Options<'_>) -> Result<(), Box<dyn Error>> {
         start,
         midi_device::decode(&gain_change, 0).ok_or("gain CC was not decoded")?,
     );
-    output.render(&mut renderer, start, &mut mono, &mut stereo_frames);
+    renderer.render_stereo(start, &mut mono, &mut scratch, &mut stereo_frames);
     let peak = |samples: &[f32]| {
         samples
             .iter()
@@ -748,28 +1134,80 @@ fn simulate(options: Options<'_>) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-const USAGE: &str = "usage: synth <MIDI client:port> <PCM device> or synth --midi-names CLIENT PORT <PCM device> [--preset PATH] [--monitor] [--sample-rate HZ] [--pcm-format s16|s24|s32] [--period-frames N] [--midi-channel N] [--pan VALUE] [--mix-gain-db DB] [--delay-ms MS] [--delay-feedback VALUE] [--delay-mix VALUE] | synth --list-devices | synth --probe-pcm hw:DEVICE | synth --simulate [PCM and effects options] | synth --save-preset PATH [SOURCE]";
+const USAGE: &str = "usage: synth <MIDI client:port> <PCM device> or synth --midi-names CLIENT PORT <PCM device> or synth --ump ENDPOINT <PCM device> [--ump-group 0–15 | --ump-route GROUP:CHANNEL ...] [--instrument basic|piano|spectral|strings|analog] [--chorus-mix VALUE] [--reverb-mix VALUE] [--preset PATH] [--program-bank DIRECTORY] [--effects-graph PATH] [--monitor] [--sample-rate HZ] [--pcm-format s16|s24|s32] [--period-frames N] [--midi-channel N] [--pan VALUE] [--mix-gain-db DB] [--delay-ms MS] [--delay-feedback VALUE] [--delay-mix VALUE] | synth --list-devices | synth --probe-pcm hw:DEVICE | synth --simulate [PCM and effects options] | synth --save-preset PATH [SOURCE]";
 
 #[derive(Default)]
 struct Options<'a> {
     settings: Settings,
     preset_path: Option<&'a Path>,
+    program_bank: Option<&'a Path>,
+    effect_graph: Option<&'a Path>,
     monitor: bool,
     midi_channel: Option<u8>,
+    ump_group: Option<u8>,
+    ump_routes: Vec<RouteAddress>,
     output: OutputOverrides,
+    sound: SoundOptions<'a>,
 }
 
 fn parse_options(args: &[String], simulation: bool) -> Result<Options<'_>, Box<dyn Error>> {
     let mut options = Options::default();
     let mut sample_rate = None;
     let mut encoding = None;
+    let mut instrument = None;
     let (mut pan, mut gain, mut delay_time, mut feedback, mut mix) = (None, None, None, None, None);
     let mut args = args.iter();
     while let Some(option) = args.next() {
         match option.as_str() {
+            "--instrument" if !simulation && instrument.is_none() => {
+                instrument = Some(
+                    InstrumentKind::parse(args.next().ok_or(USAGE)?)
+                        .ok_or("instrument must be basic, piano, spectral, strings or analog")?,
+                );
+            }
+            "--chorus-mix" if !simulation && options.sound.chorus_mix.is_none() => {
+                let mix = args.next().ok_or(USAGE)?.parse::<f64>()?;
+                if !(0.0..=1.0).contains(&mix) {
+                    return Err("chorus mix must be between 0 and 1".into());
+                }
+                options.sound.chorus_mix = Some(mix);
+            }
+            "--reverb-mix" if !simulation && options.sound.reverb_mix.is_none() => {
+                let mix = args.next().ok_or(USAGE)?.parse::<f64>()?;
+                if !(0.0..=1.0).contains(&mix) {
+                    return Err("reverb mix must be between 0 and 1".into());
+                }
+                options.sound.reverb_mix = Some(mix);
+            }
             "--monitor" if !simulation && !options.monitor => options.monitor = true,
             "--preset" if !simulation && options.preset_path.is_none() => {
                 options.preset_path = Some(Path::new(args.next().ok_or(USAGE)?));
+            }
+            "--effects-graph" if !simulation && options.effect_graph.is_none() => {
+                options.effect_graph = Some(Path::new(args.next().ok_or(USAGE)?));
+            }
+            "--program-bank" if !simulation && options.program_bank.is_none() => {
+                options.program_bank = Some(Path::new(args.next().ok_or(USAGE)?));
+            }
+            "--ump-route" if !simulation => {
+                let value = args.next().ok_or(USAGE)?;
+                let (group, channel) = value
+                    .split_once(':')
+                    .ok_or("expected --ump-route GROUP:CHANNEL")?;
+                let channel = channel
+                    .parse::<u8>()?
+                    .checked_sub(1)
+                    .ok_or("MIDI channel must be 1–16")?;
+                let address = RouteAddress::new(group.parse()?, channel)
+                    .ok_or("UMP group must be 0–15 and MIDI channel 1–16")?;
+                options.ump_routes.push(address);
+            }
+            "--ump-group" if !simulation && options.ump_group.is_none() => {
+                let group = args.next().ok_or(USAGE)?.parse::<u8>()?;
+                if group > 15 {
+                    return Err("UMP group must be between 0 and 15".into());
+                }
+                options.ump_group = Some(group);
             }
             "--midi-channel" if !simulation && options.midi_channel.is_none() => {
                 let channel = args.next().ok_or(USAGE)?.parse::<u8>()?;
@@ -813,6 +1251,7 @@ fn parse_options(args: &[String], simulation: bool) -> Result<Options<'_>, Box<d
             _ => return Err(USAGE.into()),
         }
     }
+    options.sound.instrument = instrument.unwrap_or_default();
     options.settings.rate = sample_rate.unwrap_or(options.settings.rate);
     options.settings.encoding = encoding.unwrap_or(options.settings.encoding);
     if delay_time.is_none()
@@ -840,10 +1279,16 @@ fn list_devices() -> Result<(), Box<dyn Error>> {
         Ok(devices) => (devices, None),
         Err(error) => (Vec::new(), Some(error.to_string())),
     };
+    let (ump, ump_error) = match ump_device::endpoints() {
+        Ok(endpoints) => (endpoints, None),
+        Err(error) => (Vec::new(), Some(error.to_string())),
+    };
     let inventory = serde_json::json!({
         "midi_inputs": midi,
         "pcm_playback": playback,
         "midi_error": midi_error,
+        "ump_endpoints": ump,
+        "ump_error": ump_error,
         "pcm_error": pcm_error,
     });
     println!("{}", serde_json::to_string_pretty(&inventory)?);
@@ -871,17 +1316,30 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             preset::save_patch(Path::new(destination), patch).map(drop)?;
             Ok(())
         }
+        [mode, endpoint, device, options @ ..] if mode == "--ump" => play(
+            MidiSource::Ump(PathBuf::from(endpoint)),
+            device,
+            parse_options(options, false)?,
+        ),
         [mode, client, port, device, options @ ..] if mode == "--midi-names" => {
             let source = InputSelector::Named(InputName {
                 client: client.clone(),
                 port: port.clone(),
             });
-            play(source, device, parse_options(options, false)?)
+            play(
+                MidiSource::Sequencer(source),
+                device,
+                parse_options(options, false)?,
+            )
         }
         [source, device, options @ ..] if !source.starts_with('-') => {
             let source =
                 InputSelector::address(source).ok_or("expected numeric MIDI client:port")?;
-            play(source, device, parse_options(options, false)?)
+            play(
+                MidiSource::Sequencer(source),
+                device,
+                parse_options(options, false)?,
+            )
         }
         _ => Err(USAGE.into()),
     }
@@ -971,13 +1429,17 @@ mod tests {
         let changed = Parameters {
             waveform: Waveform::Saw,
             gain_db: -12.0,
-            ..renderer.synth.parameters()
+            ..renderer.routes[0].synth.parameters()
         };
         preset::save(&path, changed).unwrap();
         let parameters = changed_preset(&mut previous, preset::read(&path).unwrap())
             .unwrap()
             .unwrap();
-        assert!(renderer.synth.set_parameters(parameters.parameters));
+        assert!(
+            renderer.routes[0]
+                .synth
+                .set_parameters(parameters.parameters)
+        );
 
         std::fs::write(&path, b"{invalid").unwrap();
         assert!(
@@ -986,7 +1448,7 @@ mod tests {
                 .is_err()
         );
         assert!(changed_preset(&mut previous, preset::read(&path).unwrap()).is_none());
-        assert_eq!(renderer.synth.parameters(), changed);
+        assert_eq!(renderer.routes[0].synth.parameters(), changed);
     }
 
     #[test]
@@ -998,9 +1460,9 @@ mod tests {
         let mut stereo = vec![0; mono.len() * encoding.frame_bytes()];
         let parameters = Parameters {
             gain_db: -6.0,
-            ..renderer.synth.parameters()
+            ..renderer.routes[0].synth.parameters()
         };
-        assert!(renderer.synth.set_parameters(parameters));
+        assert!(renderer.routes[0].synth.set_parameters(parameters));
 
         simulated_note(&mut sender, start, EventType::Noteon, 127);
         renderer.render(start, &mut mono);
@@ -1025,7 +1487,7 @@ mod tests {
                 renderer.restart_pcm(now);
                 renderer.render(now, &mut mono);
                 assert!(mono.iter().all(|&sample| sample == 0.0));
-                assert_eq!(renderer.synth.parameters(), parameters);
+                assert_eq!(renderer.routes[0].synth.parameters(), parameters);
                 encoding.stereo(&mono, &mut stereo);
                 write_block(&pcm, &io, &stereo, encoding, &mut xruns).unwrap();
                 simulated_note(&mut sender, now, EventType::Noteon, 127);

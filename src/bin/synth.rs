@@ -3,6 +3,10 @@
 mod alsa_runtime;
 
 #[cfg(target_os = "linux")]
+#[path = "../bank_reload.rs"]
+mod bank_reload;
+
+#[cfg(target_os = "linux")]
 #[path = "../monitor.rs"]
 mod monitor;
 

@@ -1,18 +1,28 @@
 //! Reusable stereo effects. Processing runs in place with fixed storage.
 
+mod chorus;
+mod echo;
+mod looper;
+mod rack;
+mod reverb;
+mod ring;
+pub use chorus::DimensionChorus;
+pub use rack::{EffectGraph, EffectRack};
+pub use reverb::SkyReverb;
+
 use serde::{Deserialize, Serialize};
 
 use crate::audio::StereoFrame;
 use crate::ramp::Ramp;
 
-const MAX_DELAY_MS: f32 = 2_000.0;
+const MAX_DELAY_MS: f64 = 2_000.0;
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct DelaySettings {
-    pub time_ms: f32,
-    pub feedback: f32,
-    pub mix: f32,
+    pub time_ms: f64,
+    pub feedback: f64,
+    pub mix: f64,
 }
 
 impl Default for DelaySettings {
@@ -33,16 +43,34 @@ impl DelaySettings {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+struct Tap {
+    frames: usize,
+    fraction: f64,
+}
+
+impl Tap {
+    fn new(sample_rate: u32, ms: f64) -> Self {
+        let delay = (f64::from(sample_rate) * ms / 1_000.0).max(1.0);
+        let frames = delay as usize;
+        Self {
+            frames,
+            fraction: delay - frames as f64,
+        }
+    }
+}
+
 /// A stereo delay with cross-channel feedback and a movable read tap.
 /// Its maximum delay buffer is allocated at construction.
 pub struct StereoDelay {
     line: Vec<StereoFrame>,
     cursor: usize,
     written: usize,
+    nonzero_frames: usize,
     sample_rate: u32,
-    tap: usize,
-    next_tap: usize,
-    requested_tap: usize,
+    tap: Tap,
+    next_tap: Tap,
+    requested_tap: Tap,
     blend: Ramp,
     feedback: Ramp,
     mix: Ramp,
@@ -55,11 +83,12 @@ impl StereoDelay {
         if !(1..=384_000).contains(&sample_rate) || !settings.is_valid() {
             return None;
         }
-        let tap = Self::frames(sample_rate, settings.time_ms);
+        let tap = Tap::new(sample_rate, settings.time_ms);
         Some(Self {
-            line: vec![[0.0; 2]; Self::frames(sample_rate, MAX_DELAY_MS)],
+            line: vec![[0.0; 2]; Tap::new(sample_rate, MAX_DELAY_MS).frames],
             cursor: 0,
             written: 0,
+            nonzero_frames: 0,
             sample_rate,
             tap,
             next_tap: tap,
@@ -73,11 +102,11 @@ impl StereoDelay {
 
     /// Requests a new delay time. Active taps crossfade over 10 ms.
     /// During a crossfade, only the latest subsequent target is retained.
-    pub fn set_time(&mut self, time_ms: f32) -> bool {
+    pub fn set_time(&mut self, time_ms: f64) -> bool {
         if !(1.0..=MAX_DELAY_MS).contains(&time_ms) {
             return false;
         }
-        self.requested_tap = Self::frames(self.sample_rate, time_ms);
+        self.requested_tap = Tap::new(self.sample_rate, time_ms);
         if self.written == 0 {
             self.tap = self.requested_tap;
             self.next_tap = self.tap;
@@ -87,13 +116,24 @@ impl StereoDelay {
     }
 
     /// Adjusts feedback and wet mix over 10 ms. Zero mix bypasses the delay.
-    pub fn set_controls(&mut self, feedback: f32, mix: f32) -> bool {
+    pub fn set_controls(&mut self, feedback: f64, mix: f64) -> bool {
         if !(0.0..=0.95).contains(&feedback) || !(0.0..=1.0).contains(&mix) {
             return false;
         }
         self.feedback.set(feedback, self.smoothing_frames);
         self.mix.set(mix, self.smoothing_frames);
         true
+    }
+
+    pub fn has_tail(&self) -> bool {
+        self.nonzero_frames != 0
+    }
+
+    pub fn advance_silence(&mut self, frames: usize) {
+        debug_assert!(!self.has_tail());
+        self.mix.advance(frames);
+        self.feedback.advance(frames);
+        self.clear();
     }
 
     pub fn process(&mut self, frames: &mut [StereoFrame]) {
@@ -120,15 +160,26 @@ impl StereoDelay {
                 }
             }
             let feedback = self.feedback.tick();
-            self.line[self.cursor] = [left + feedback * delayed[1], right + feedback * delayed[0]];
+            let left = f64::from(left);
+            let right = f64::from(right);
+            if self.written == self.line.len() && self.line[self.cursor] != [0.0; 2] {
+                self.nonzero_frames -= 1;
+            }
+            let next = [
+                (left + feedback * delayed[1]) as f32,
+                (right + feedback * delayed[0]) as f32,
+            ]
+            .map(|sample| if sample.abs() < 1.0e-20 { 0.0 } else { sample });
+            self.nonzero_frames += usize::from(next != [0.0; 2]);
+            self.line[self.cursor] = next;
             self.written = (self.written + 1).min(self.line.len());
             self.cursor += 1;
             if self.cursor == self.line.len() {
                 self.cursor = 0;
             }
             *frame = [
-                left * (1.0 - wet) + delayed[0] * wet,
-                right * (1.0 - wet) + delayed[1] * wet,
+                (left * (1.0 - wet) + delayed[0] * wet) as f32,
+                (right * (1.0 - wet) + delayed[1] * wet) as f32,
             ];
         }
     }
@@ -137,27 +188,32 @@ impl StereoDelay {
     pub fn clear(&mut self) {
         self.cursor = 0;
         self.written = 0;
+        self.nonzero_frames = 0;
         self.tap = self.requested_tap;
         self.next_tap = self.tap;
         self.blend = Ramp::new(0.0);
     }
 
-    fn read_tap(&self, tap: usize) -> StereoFrame {
-        if tap > self.written {
-            return [0.0; 2];
+    fn read_tap(&self, tap: Tap) -> [f64; 2] {
+        let mut current = self.history(tap.frames).map(f64::from);
+        if tap.fraction != 0.0 {
+            let older = self.history(tap.frames + 1).map(f64::from);
+            current[0] += (older[0] - current[0]) * tap.fraction;
+            current[1] += (older[1] - current[1]) * tap.fraction;
         }
-        let index = if self.cursor >= tap {
-            self.cursor - tap
-        } else {
-            self.line.len() - (tap - self.cursor)
-        };
-        self.line[index]
+        current
     }
 
-    fn frames(sample_rate: u32, ms: f32) -> usize {
-        (f64::from(sample_rate) * f64::from(ms) / 1_000.0)
-            .round()
-            .max(1.0) as usize
+    fn history(&self, frames: usize) -> StereoFrame {
+        if frames > self.written {
+            return [0.0; 2];
+        }
+        let index = if self.cursor >= frames {
+            self.cursor - frames
+        } else {
+            self.line.len() - (frames - self.cursor)
+        };
+        self.line[index]
     }
 }
 

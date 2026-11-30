@@ -54,6 +54,12 @@ cargo run --release --locked --bin synth -- \
 
 `--list-devices` 以 JSON 列出 MIDI 输出端口和原生 PCM 播放设备。 `--probe-pcm` 在开始播放前查询设备支持的立体声采样率与格式组合。可按显示的客户端名和端口名选择 MIDI 设备，以便地址变化后重连。默认 MIDI 通道为 1。
 
+`ump_endpoints` には `--ump` で指定できる `path`、対応プロトコルと現在のプロトコル（`supported_protocols`、`current_protocol`）、各 Function Block の方向・有効状態・グループが表示されます。`available_groups` は有効なブロックが使用する 0〜15 のグループをまとめた配列で、メタデータから確定できない場合は `null` です。方向は ALSA の報告値です。取得エラーは `ump_error`、各エンドポイントの `error`、または `function_block_errors` に表示されます。一覧取得は ALSA のコントロールデバイスを読み取り、演奏中の再接続は MIDI ワーカーで指定パスを開き直します。再接続でデバイス番号が変わる構成では、永続的なデバイスシンボリックリンクを `--ump` に指定できます。
+
+`ump_endpoints` reports the `path` accepted by `--ump`, the supported and current protocols, and the direction, active state, and groups of each Function Block. `available_groups` combines the zero-based groups (0–15) of active blocks and is `null` when metadata is insufficient. Directions are reported by ALSA. Discovery errors appear in `ump_error`, each endpoint’s `error`, or `function_block_errors`. Discovery reads the ALSA control device. During playback, the MIDI worker reopens the configured path. Pass a persistent device symlink to `--ump` if device numbers can change on reconnect.
+
+`ump_endpoints` 显示可传给 `--ump` 的 `path`、支持的协议和当前协议，以及各功能块的方向、启用状态及组。`available_groups` 汇总已启用功能块使用的组，编号为 0 到 15。元数据不足时，该值为 `null`。方向由 ALSA 报告。发现错误显示在 `ump_error`、各端点的 `error` 或 `function_block_errors` 中。设备发现通过 ALSA 控制设备读取信息。播放期间，MIDI 工作线程重新打开配置的路径。如重连可能改变设备编号，可为 `--ump` 指定持久的设备符号链接。
+
 ## 384 kHz PCM
 
 ```sh
@@ -180,6 +186,104 @@ During playback with `--preset`, run the printed `kill -USR1 <PID>` command from
 
 使用 `--preset` 播放时，在另一终端执行启动日志中的 `kill -USR1 <PID>`，即可将最新生效的音源与输出设置保存到同一文件。日志会记录保存完成。
 
+## MIDI Program Change
+
+```sh
+mkdir -p programs
+cargo run --release --locked --bin synth -- --save-preset programs/0.json
+cargo run --release --locked --bin synth -- --save-preset programs/1.json patch.json
+cargo run --release --locked --bin synth -- 24:0 hw:CARD=USB,DEV=0 \
+  --program-bank programs --monitor
+```
+
+`--program-bank` は `0.json`～`127.json` を起動前に読み込みます。たとえば MIDI メッセージ上の Program Change 1 は `1.json` を選びます。機器の画面が1始まりの場合は表示番号と MIDI の値が1ずれます。空きスロットへの変更は無視し、読み込めない番号付きプリセットがあれば起動時に知らせます。初回の Program Change までは既定音色か `--preset` の音色を使います。
+
+`--program-bank` preloads `0.json` through `127.json` before playback. MIDI Program Change 1 selects `1.json`. A controller that numbers programs from 1 will display a number one greater than the wire value. Empty slots are ignored. An unreadable numbered preset is reported at startup. The default or `--preset` patch remains active until the first selection.
+
+`--program-bank` 在播放前加载 `0.json` 至 `127.json`。例如 MIDI 消息中的 Program Change 1 会选择 `1.json`。从 1 开始显示的控制器，其显示编号比消息中的值大 1。空槽位会被忽略，无法读取的编号预设会在启动时报告。首次选择前使用默认音色或 `--preset` 指定的音色。
+
+音源と出力設定は同じサンプル位置から適用します。発音中のボイスを保持し、波形・ゲイン・パンなどは既存の平滑化を使います。バンクのファイルの変更は下記の再読み込み手順で反映します。監視 API の `program_number` で選択中の番号を確認できます。`--preset` 併用時の `kill -USR1` は、そのパスに現在値を保存します。
+
+Synth and output settings apply at the same sample position. Active voices continue, with the existing smoothing for waveform, gain, pan, and related parameters. Use the reload procedure below to load edits to the bank. The monitor exposes the selected slot as `program_number`. When `--preset` is also supplied, `kill -USR1` saves the current values to that path.
+
+音源和输出设置从同一采样位置生效，持续发音保留，波形、增益及声像等沿用已有的平滑处理。修改音色库后可按下方步骤重新加载。监控 API 的 `program_number` 显示当前槽位。若同时指定了 `--preset`，`kill -USR1` 会将当前参数保存到该路径。
+
+### MIDI Bank Select
+
+```sh
+mkdir -p programs/130
+cargo run --release --locked --bin synth -- --save-preset programs/130/5.json patch.json
+```
+
+バンク番号は **CC0 × 128 + CC32**（0～16383）です。CC0=1、CC32=2 の後に Program Change 5 を送ると `programs/130/5.json` を選びます。CC0・CC32 は次に使用する番号の各部分だけを更新し、Program Change まで発音中の音色はそのままです。未登録のバンクやスロットを指定した場合は現在の音色を保持します。
+
+Bank numbers are **CC0 × 128 + CC32** (0–16383). Send CC0=1, CC32=2, then Program Change 5 to select `programs/130/5.json`. Each CC updates its part of the pending number. The current sound stays active until a Program Change selects a populated slot.
+
+音色库编号为 **CC0 × 128 + CC32**（0–16383）。发送 CC0=1、CC32=2，再发送 Program Change 5，即可选中 `programs/130/5.json`。每条 CC 只更新待选编号的对应部分。收到有效的 Program Change 前，保持当前音色。
+
+`--program-bank programs` は番号付きサブディレクトリも起動時に読み込みます。直下の `0.json`～`127.json` は従来どおりバンク0です。バンク0を `programs/0/` に置く場合は、直下の番号付きファイルを移してください。監視 API は適用済みの `bank_number` と `program_number` を返します。
+
+`--program-bank programs` also preloads numbered subdirectories. Root-level files `0.json` through `127.json` still form bank 0. Move those files into `programs/0/` if you prefer to keep bank 0 in a subdirectory. The monitor reports the applied `bank_number` and `program_number`.
+
+`--program-bank programs` 启动时也会预载编号子目录。根目录下的 `0.json` 至 `127.json` 仍为音色库 0。若使用 `programs/0/`，请将根目录的编号文件移入此目录。监控 API 返回已应用的 `bank_number` 和 `program_number`。
+
+[MIDI Association Bank Select](https://midi.org/about-midi-part-3midi-messages)
+
+### Program bank reload
+
+```sh
+kill -HUP <PID>
+```
+
+`--program-bank` を指定したプロセスの起動ログに、このコマンドと実際の PID が表示されます。ファイルの編集が終わってから別の端末で実行し、ログに `Reloaded program banks` が出たら次の Program Change を送ります。再読み込みだけでは現在の音色を変更しません。ファイルの読み込みや検証に失敗した場合は、エラーをログに出し、それまでのバンクを使い続けます。
+
+When started with `--program-bank`, the process prints this command with its PID. Run it after editing the files. Once the log reports `Reloaded program banks`, subsequent Program Changes use the new bank data. Reloading leaves the sounding patch intact. Any read or validation error is logged and the previous banks stay available.
+
+使用 `--program-bank` 启动后，日志会显示含实际 PID 的命令。编辑完成后执行此命令。日志出现 `Reloaded program banks` 后，后续 Program Change 将使用新音色库。重新加载会保留当前发声的音色。读取或验证失败时记录错误并继续使用旧音色库。
+
+## MIDI 2.0 UMP
+
+```sh
+cargo run --release --locked --bin synth -- --list-devices
+cargo run --release --locked --bin synth -- \
+  --ump /dev/snd/umpC1D0 hw:CARD=USB,DEV=0 \
+  --ump-group 0 --midi-channel 1 --program-bank programs --monitor
+```
+
+Pi 上で Linux の ALSA raw UMP エンドポイントを選び、上のデバイスパスを置き換えます。既定は UMP グループ 0、MIDI チャンネル 1 です。バンク付きの MIDI 2.0 Program Change は1イベントとして扱い、既存の `programs/<bank>/<program>.json` を選びます。Bank Valid がオフなら適用済みのバンクを使います。MIDI 1.0 の ALSA Sequencer 起動方法も引き続き使えます。
+
+On the Pi, select a Linux ALSA raw UMP endpoint and replace the example path. Defaults are UMP group 0 and MIDI channel 1. A bank-aware MIDI 2.0 Program Change selects the existing `programs/<bank>/<program>.json` slot as one event. With Bank Valid clear, it uses the applied bank. The existing MIDI 1.0 ALSA Sequencer invocation remains available.
+
+在 Pi 上选择 Linux ALSA 原始 UMP 端点，并替换示例路径。默认 UMP 组为 0，MIDI 通道为 1。带音色库的 MIDI 2.0 Program Change 作为一个事件选择现有的 `programs/<bank>/<program>.json` 槽位。Bank Valid 未置位时，使用已应用的音色库。原有 MIDI 1.0 ALSA Sequencer 启动方式仍可使用。
+
+UMP の MIDI 2.0 メッセージは16 bit のノートベロシティと32 bit の CC・ピッチベンドを保持して音源へ渡します。連続制御の計算と平滑化には倍精度を使い、ディレイ時間はサンプル間を補間します。Note Off のベロシティも受信します。リリース時間はプリセットの設定で決まります。MIDI 1.0 は既存の7 bit／14 bit 範囲で処理します。
+
+MIDI 2.0 over UMP carries 16-bit note velocity and 32-bit CC and pitch bend to the engine. Continuous controls use double precision for mapping and smoothing, with fractional-sample delay interpolation. Note Off velocity also reaches the engine. Release time follows the preset. MIDI 1.0 keeps its existing 7-bit and 14-bit ranges.
+
+UMP 中的 MIDI 2.0 消息保留 16 位音符力度与 32 位 CC 和弯音直至音源。连续控制使用双精度计算和平滑处理，延迟时间支持采样间插值。音源也接收 Note Off 力度，释音时间由预设决定。MIDI 1.0 沿用 7 位和 14 位范围。
+
+[Linux ALSA UMP](https://docs.kernel.org/sound/designs/midi-2.0.html) · [MIDI Association MIDI 2.0](https://midi.org/details-about-midi-2-0-midi-ci-profiles-and-property-exchange-updated-june-2023)
+
+### Multiple UMP routes
+
+```sh
+cargo run --release --locked --bin synth -- \
+  --ump /dev/snd/umpC1D0 hw:CARD=USB,DEV=0 --program-bank programs \
+  --ump-route 0:1 --ump-route 0:2 --ump-route 1:1 --monitor
+```
+
+`--ump-route GROUP:CHANNEL` は繰り返し指定できます。グループは 0～15、チャンネルは 1～16 です。各ルートは8音の音源、CC、ピッチベンド、バンク／プログラム選択、ステレオ出力処理を独立して持ち、最後に合成します。指定したルートだけを受信キューに入れます。単一ルートでは従来どおり `--ump-group` と `--midi-channel` を使えます。
+
+Repeat `--ump-route GROUP:CHANNEL` with groups 0–15 and channels 1–16. Each route has its own eight voices, CC, pitch bend, bank/program selection, and stereo processing before the final mix. Only configured routes enter the input queue. The existing `--ump-group` and `--midi-channel` options still select a single route.
+
+可多次指定 `--ump-route GROUP:CHANNEL`，组编号为 0–15，通道编号为 1–16。每条路由拥有独立的 8 音音源、CC、弯音、音色库／程序选择及立体声处理，最后统一混音。只有配置的路由会进入输入队列。原有 `--ump-group` 与 `--midi-channel` 仍可选择单条路由。
+
+起動時の `--preset` は全ルートの初期値になります。起動後のファイル再読み込みと `kill -USR1` の保存対象は先頭ルートです。プログラムバンクは共有し、音色選択はルートごとに保持します。監視 API の `routes` で各ルートのボイス数・バンク・プログラムを確認できます。CPU とディレイ用メモリの使用量は、実際に発音するルート数と有効化したルート数に応じて増えます。
+
+The startup `--preset` initializes all routes. Live file reload and `kill -USR1` save apply to the first route. Routes share the bank data and retain independent selections. The monitor's `routes` lists voices, bank, and program per route. CPU load scales with sounding routes, and delay memory scales with configured routes.
+
+启动时的 `--preset` 用于初始化所有路由。运行期间的文件重新加载和 `kill -USR1` 保存应用于首条路由。各路由共享音色库数据并独立保存所选音色。监控 API 的 `routes` 显示各路由的发音数、音色库和程序。CPU 负载随正在发音的路由数增长，延迟内存随配置的路由数增长。
+
 ## 再接続 / Reconnection / 重连
 
 MIDI 切断時はボイスをフェードアウトし、接続時に記録した ALSA クライアント名とポート名の組を使って再接続します。同名の組が複数ある場合は一意になるまで待ちます。PCM は起動時に指定したデバイス名で再接続するため、USB 機器にはカード番号よりも `CARD=...` を使います。再接続時は現在の音色を保持し、無音から再開します。物理機器の抜き差しは Pi 5 で検証します。
@@ -238,6 +342,7 @@ Match User synth-monitor
 
 | CC | 日本語 | English | 简体中文 | Values |
 | --- | --- | --- | --- | --- |
+| 0 | バンク上位 | Bank select MSB | 音色库高位 | 0–127 |
 | 7 | 音源ゲイン | Synth gain | 音源增益 | −60–0 dB |
 | 10 | パン | Pan | 声像 | 0 left · 64 center · 127 right |
 | 11 | ミックスゲイン | Mix gain | 混音增益 | −60–0 dB |
@@ -245,6 +350,7 @@ Match User synth-monitor
 | 17 | フィードバック | Delay feedback | 延迟反馈 | 0–0.95 |
 | 18 | ウェット量 | Delay mix | 延迟湿声比例 | 0–1 |
 | 19 | ディレイ有効 | Delay enable | 延迟开关 | 0–63 off · 64–127 on |
+| 32 | バンク下位 | Bank select LSB | 音色库低位 | 0–127 |
 | 64 | サステインペダル | Sustain pedal | 延音踏板 | 0–63 off · 64–127 on |
 | 70 | 波形 | Waveform | 波形 | 0–63 sine · 64–127 saw |
 | 72 | リリース | Release | 释音 | 5–2000 ms |

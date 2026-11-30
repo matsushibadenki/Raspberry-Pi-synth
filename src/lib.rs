@@ -2,6 +2,7 @@
 
 pub mod audio;
 pub mod effects;
+pub mod instruments;
 mod ramp;
 
 #[cfg(target_os = "linux")]
@@ -9,6 +10,7 @@ pub mod hardware;
 pub mod midi;
 mod poly;
 pub mod preset;
+pub mod ump;
 pub use poly::{Parameters, PolySynth, VOICE_COUNT, Waveform};
 use std::f64::consts::TAU;
 

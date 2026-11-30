@@ -11,9 +11,9 @@ pub type StereoFrame = [f32; 2];
 #[serde(deny_unknown_fields)]
 pub struct MixSettings {
     /// Linear balance from hard left (-1) to hard right (+1).
-    pub pan: f32,
+    pub pan: f64,
     /// Strip gain from -60 to +12 dB.
-    pub gain_db: f32,
+    pub gain_db: f64,
 }
 
 impl MixSettings {
@@ -21,15 +21,44 @@ impl MixSettings {
         (-1.0..=1.0).contains(&self.pan) && (-60.0..=12.0).contains(&self.gain_db)
     }
 
-    fn gains(self) -> Option<StereoFrame> {
+    fn gains(self) -> Option<[f64; 2]> {
         if !self.is_valid() {
             return None;
         }
-        let gain = 10.0_f32.powf(self.gain_db / 20.0);
+        let gain = 10.0_f64.powf(self.gain_db / 20.0);
         Some([
             gain * (1.0 - self.pan.max(0.0)),
             gain * (1.0 + self.pan.min(0.0)),
         ])
+    }
+}
+
+/// A smoothed instrument gain for stereo sources.
+pub struct LinearGain {
+    level: Ramp,
+    target_db: f64,
+    frames: u32,
+}
+
+impl LinearGain {
+    pub fn new(rate: u32) -> Self {
+        Self {
+            level: Ramp::new(1.0),
+            target_db: 0.0,
+            frames: rate.div_ceil(100).max(1),
+        }
+    }
+
+    pub fn apply(&mut self, gain_db: f64, samples: &mut [StereoFrame]) {
+        if gain_db != self.target_db && (-60.0..=24.0).contains(&gain_db) {
+            self.target_db = gain_db;
+            self.level.set(10.0_f64.powf(gain_db / 20.0), self.frames);
+        }
+        for [left, right] in samples {
+            let gain = self.level.tick() as f32;
+            *left *= gain;
+            *right *= gain;
+        }
     }
 }
 
@@ -63,19 +92,32 @@ impl MixStrip {
         true
     }
 
+    pub fn advance_silence(&mut self, frames: usize) {
+        self.left.advance(frames);
+        self.right.advance(frames);
+    }
+
     /// Adds a mono source to the corresponding destination frames.
     pub fn mix_mono(&mut self, source: &[f32], destination: &mut [StereoFrame]) {
         for (&sample, frame) in source.iter().zip(destination) {
-            frame[0] += sample * self.left.tick();
-            frame[1] += sample * self.right.tick();
+            frame[0] = (f64::from(frame[0]) + f64::from(sample) * self.left.tick()) as f32;
+            frame[1] = (f64::from(frame[1]) + f64::from(sample) * self.right.tick()) as f32;
+        }
+    }
+
+    /// Applies stereo balance and gain in place.
+    pub fn apply_stereo(&mut self, frames: &mut [StereoFrame]) {
+        for frame in frames {
+            frame[0] = (f64::from(frame[0]) * self.left.tick()) as f32;
+            frame[1] = (f64::from(frame[1]) * self.right.tick()) as f32;
         }
     }
 
     /// Adds a stereo source, applying the balance as independent channel gains.
     pub fn mix_stereo(&mut self, source: &[StereoFrame], destination: &mut [StereoFrame]) {
         for (&[left, right], frame) in source.iter().zip(destination) {
-            frame[0] += left * self.left.tick();
-            frame[1] += right * self.right.tick();
+            frame[0] = (f64::from(frame[0]) + f64::from(left) * self.left.tick()) as f32;
+            frame[1] = (f64::from(frame[1]) + f64::from(right) * self.right.tick()) as f32;
         }
     }
 }

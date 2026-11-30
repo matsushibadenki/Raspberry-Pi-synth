@@ -2,7 +2,11 @@ use std::io;
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::time::{Duration, Instant};
 
-use raspberry_pi_synth::{Parameters, preset::OutputParameters};
+use raspberry_pi_synth::ump::RouteAddress;
+use raspberry_pi_synth::{
+    Parameters,
+    preset::{OutputParameters, ProgramAddress},
+};
 use rtrb::{Consumer, Producer, RingBuffer};
 use serde::Serialize;
 use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
@@ -31,6 +35,41 @@ pub struct Status {
     pub pcm_format: Option<&'static str>,
 }
 
+#[derive(Clone, Copy, Default, Serialize)]
+pub struct RouteStatus {
+    pub group: u8,
+    pub channel: u8,
+    pub active_voices: usize,
+    pub bank_number: Option<u16>,
+    pub program_number: Option<u8>,
+}
+
+#[derive(Clone, Copy)]
+pub struct RouteStatuses {
+    rows: [RouteStatus; RouteAddress::COUNT],
+    len: usize,
+}
+
+impl Default for RouteStatuses {
+    fn default() -> Self {
+        Self {
+            rows: [RouteStatus::default(); RouteAddress::COUNT],
+            len: 0,
+        }
+    }
+}
+
+impl RouteStatuses {
+    pub fn push(&mut self, status: RouteStatus) {
+        self.rows[self.len] = status;
+        self.len += 1;
+    }
+
+    fn as_slice(&self) -> &[RouteStatus] {
+        &self.rows[..self.len]
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Snapshot {
     captured_at: Instant,
@@ -38,6 +77,8 @@ struct Snapshot {
     status: Status,
     parameters: Parameters,
     output: OutputParameters,
+    active_program: Option<ProgramAddress>,
+    routes: RouteStatuses,
 }
 
 #[derive(Serialize)]
@@ -48,7 +89,10 @@ struct SnapshotResponse<'a> {
     status: Status,
     parameters: Parameters,
     output: OutputParameters,
+    bank_number: Option<u16>,
+    program_number: Option<u8>,
     preset_name: Option<&'a str>,
+    routes: &'a [RouteStatus],
 }
 
 pub struct Publisher {
@@ -63,7 +107,13 @@ impl Publisher {
     pub fn publish(
         &mut self,
         now: Instant,
-        capture: impl FnOnce() -> (Status, Parameters, OutputParameters),
+        capture: impl FnOnce() -> (
+            Status,
+            Parameters,
+            OutputParameters,
+            Option<ProgramAddress>,
+            RouteStatuses,
+        ),
     ) {
         if self
             .last_attempt
@@ -72,7 +122,7 @@ impl Publisher {
             return;
         }
         self.last_attempt = Some(now);
-        let (status, parameters, output) = capture();
+        let (status, parameters, output, active_program, routes) = capture();
         let sequence = self.sequence + 1;
         if self
             .slot
@@ -82,6 +132,8 @@ impl Publisher {
                 status,
                 parameters,
                 output,
+                active_program,
+                routes,
             })
             .is_ok()
         {
@@ -178,6 +230,13 @@ fn respond(
         if age >= STALE_AFTER {
             (503, r#"{"error":"stale_snapshot"}"#.into())
         } else {
+            let program_name = snapshot.active_program.map(|address| {
+                if address.bank == 0 {
+                    address.program.to_string()
+                } else {
+                    format!("{}/{}", address.bank, address.program)
+                }
+            });
             let payload = SnapshotResponse {
                 instance_id,
                 sequence: snapshot.sequence,
@@ -185,7 +244,10 @@ fn respond(
                 status: snapshot.status,
                 parameters: snapshot.parameters,
                 output: snapshot.output,
-                preset_name,
+                bank_number: snapshot.active_program.map(|address| address.bank),
+                program_number: snapshot.active_program.map(|address| address.program),
+                preset_name: program_name.as_deref().or(preset_name),
+                routes: snapshot.routes.as_slice(),
             };
             match serde_json::to_string(&payload) {
                 Ok(json) => (200, json),
@@ -271,7 +333,13 @@ mod tests {
         };
         let start = Instant::now();
         publisher.publish(start - Duration::from_secs(4), || {
-            (status, Parameters::default(), OutputParameters::default())
+            (
+                status,
+                Parameters::default(),
+                OutputParameters::default(),
+                None,
+                RouteStatuses::default(),
+            )
         });
         let (code, _, body) = get();
         assert_eq!(code, 503);
@@ -287,7 +355,15 @@ mod tests {
             gain_db: -12.0,
             ..Parameters::default()
         };
-        publisher.publish(start, || (status, parameters, OutputParameters::default()));
+        publisher.publish(start, || {
+            (
+                status,
+                parameters,
+                OutputParameters::default(),
+                None,
+                RouteStatuses::default(),
+            )
+        });
         publisher.publish(start + Duration::from_millis(1), || {
             panic!("published faster than 1 Hz")
         });

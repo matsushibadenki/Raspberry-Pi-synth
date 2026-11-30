@@ -1,3 +1,4 @@
+use crate::instruments::analog::Ladder;
 use crate::ramp::Ramp;
 use serde::{Deserialize, Serialize};
 use std::f32::consts::{PI, TAU};
@@ -8,7 +9,7 @@ const SAW_TABLES: usize = 10;
 const LIMIT: f32 = 0.95;
 const KNEE: f32 = 0.8;
 const HEADROOM: f32 = 0.25;
-const BEND_SEMITONES: f32 = 2.0;
+const BEND_SEMITONES: f64 = 2.0;
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -21,12 +22,12 @@ pub enum Waveform {
 #[serde(deny_unknown_fields)]
 pub struct Parameters {
     pub waveform: Waveform,
-    pub cutoff_hz: f32,
-    pub attack_ms: f32,
-    pub decay_ms: f32,
-    pub sustain: f32,
-    pub release_ms: f32,
-    pub gain_db: f32,
+    pub cutoff_hz: f64,
+    pub attack_ms: f64,
+    pub decay_ms: f64,
+    pub sustain: f64,
+    pub release_ms: f64,
+    pub gain_db: f64,
 }
 
 impl Default for Parameters {
@@ -74,7 +75,7 @@ enum Envelope {
     Release {
         frame: u32,
         total: u32,
-        start: f32,
+        start: f64,
         order: u64,
     },
 }
@@ -83,23 +84,25 @@ struct Voice {
     note: u8,
     note_id: u64,
     started: u64,
-    phase: f32,
-    step: f32,
+    phase: f64,
+    step: f64,
     saw_table: usize,
-    velocity: f32,
+    velocity: f64,
     pedal_held: bool,
     envelope: Envelope,
-    level: f32,
-    filtered: f32,
-    last: f32,
+    level: f64,
+    filtered: f64,
+    detuned_phase: f64,
+    ladder: Ladder,
+    last: f64,
 }
 
 impl Voice {
-    fn next_level(&mut self, sustain: f32, decay_frames: u32) -> bool {
+    fn next_level(&mut self, sustain: f64, decay_frames: u32) -> bool {
         match &mut self.envelope {
             Envelope::Attack { frame, total } => {
                 *frame += 1;
-                self.level = *frame as f32 / *total as f32;
+                self.level = f64::from(*frame) / f64::from(*total);
                 if frame == total {
                     self.envelope = Envelope::Decay {
                         frame: 0,
@@ -109,7 +112,7 @@ impl Voice {
             }
             Envelope::Decay { frame, total } => {
                 *frame += 1;
-                self.level = 1.0 + (sustain - 1.0) * (*frame as f32 / *total as f32);
+                self.level = 1.0 + (sustain - 1.0) * (f64::from(*frame) / f64::from(*total));
                 if frame == total {
                     self.envelope = Envelope::Sustain;
                 }
@@ -125,7 +128,7 @@ impl Voice {
                 if frame == total {
                     return false;
                 }
-                self.level = *start * (1.0 - *frame as f32 / *total as f32);
+                self.level = *start * (1.0 - f64::from(*frame) / f64::from(*total));
             }
         }
         true
@@ -162,23 +165,30 @@ fn make_saw_tables() -> Vec<f32> {
     tables
 }
 
-fn lookup(table: &[f32], phase: f32) -> f32 {
-    let position = phase * TABLE_SIZE as f32;
+fn lookup(table: &[f32], phase: f64) -> f64 {
+    let position = phase * TABLE_SIZE as f64;
     let index = position as usize;
-    let first = table[index % TABLE_SIZE];
-    let next = table[(index + 1) % TABLE_SIZE];
-    first + (next - first) * (position - index as f32)
+    let first = f64::from(table[index % TABLE_SIZE]);
+    let next = f64::from(table[(index + 1) % TABLE_SIZE]);
+    first + (next - first) * (position - index as f64)
 }
+
+struct WaveTables {
+    sine: [f32; TABLE_SIZE],
+    saw: Vec<f32>,
+}
+
+static WAVE_TABLES: std::sync::OnceLock<WaveTables> = std::sync::OnceLock::new();
 
 /// An eight-voice engine for one MIDI input stream.
 /// Rendering and event handling use fixed storage after construction.
 pub struct PolySynth {
-    sample_rate: f32,
+    sample_rate: f64,
+    analog: bool,
     voices: [VoiceSlot; VOICE_COUNT],
     notes: [NoteOrder; 128],
     order: u64,
-    sine_table: [f32; TABLE_SIZE],
-    saw_tables: Vec<f32>,
+    tables: &'static WaveTables,
     parameters: Parameters,
     filter: Ramp,
     gain: Ramp,
@@ -196,23 +206,42 @@ pub struct PolySynth {
 impl PolySynth {
     /// Creates the engine and precomputes the band-limited oscillator tables.
     pub fn new(sample_rate: u32) -> Option<Self> {
+        Self::with_analog(sample_rate, false)
+    }
+
+    /// Creates the dual-oscillator analog signal path.
+    pub fn new_analog(sample_rate: u32) -> Option<Self> {
+        if sample_rate < 25 {
+            return None;
+        }
+        Self::with_analog(sample_rate, true)
+    }
+
+    fn with_analog(sample_rate: u32, analog: bool) -> Option<Self> {
         if sample_rate == 0 {
             return None;
         }
-        let sample_rate = sample_rate as f32;
+        let sample_rate = f64::from(sample_rate);
         let parameters = Parameters::default();
         Some(Self {
             sample_rate,
+            analog,
             voices: std::array::from_fn(|_| VoiceSlot {
                 voice: None,
                 tail: Ramp::new(0.0),
             }),
             notes: [NoteOrder::default(); 128],
             order: 0,
-            sine_table: std::array::from_fn(|frame| (TAU * frame as f32 / TABLE_SIZE as f32).sin()),
-            saw_tables: make_saw_tables(),
+            tables: WAVE_TABLES.get_or_init(|| WaveTables {
+                sine: std::array::from_fn(|frame| (TAU * frame as f32 / TABLE_SIZE as f32).sin()),
+                saw: make_saw_tables(),
+            }),
             parameters,
-            filter: Ramp::new(Self::filter_coefficient(sample_rate, parameters.cutoff_hz)),
+            filter: Ramp::new(Self::filter_coefficient(
+                sample_rate,
+                parameters.cutoff_hz,
+                analog,
+            )),
             gain: Ramp::new(1.0),
             sustain: Ramp::new(parameters.sustain),
             saw_mix: Ramp::new(0.0),
@@ -239,24 +268,39 @@ impl PolySynth {
             return false;
         }
 
-        self.filter.set(
-            Self::filter_coefficient(self.sample_rate, parameters.cutoff_hz),
-            self.smooth_frames,
-        );
-        self.gain
-            .set(10.0_f32.powf(parameters.gain_db / 20.0), self.smooth_frames);
-        self.sustain.set(parameters.sustain, self.smooth_frames);
-        self.saw_mix.set(
-            if parameters.waveform == Waveform::Saw {
-                1.0
-            } else {
-                0.0
-            },
-            self.smooth_frames,
-        );
-        self.attack_frames = Self::frames(self.sample_rate, parameters.attack_ms);
-        self.decay_frames = Self::frames(self.sample_rate, parameters.decay_ms);
-        self.release_frames = Self::frames(self.sample_rate, parameters.release_ms);
+        let previous = self.parameters;
+        if parameters.cutoff_hz != previous.cutoff_hz {
+            self.filter.set(
+                Self::filter_coefficient(self.sample_rate, parameters.cutoff_hz, self.analog),
+                self.smooth_frames,
+            );
+        }
+        if parameters.gain_db != previous.gain_db {
+            self.gain
+                .set(10.0_f64.powf(parameters.gain_db / 20.0), self.smooth_frames);
+        }
+        if parameters.sustain != previous.sustain {
+            self.sustain.set(parameters.sustain, self.smooth_frames);
+        }
+        if parameters.waveform != previous.waveform {
+            self.saw_mix.set(
+                if parameters.waveform == Waveform::Saw {
+                    1.0
+                } else {
+                    0.0
+                },
+                self.smooth_frames,
+            );
+        }
+        if parameters.attack_ms != previous.attack_ms {
+            self.attack_frames = Self::frames(self.sample_rate, parameters.attack_ms);
+        }
+        if parameters.decay_ms != previous.decay_ms {
+            self.decay_frames = Self::frames(self.sample_rate, parameters.decay_ms);
+        }
+        if parameters.release_ms != previous.release_ms {
+            self.release_frames = Self::frames(self.sample_rate, parameters.release_ms);
+        }
         self.parameters = parameters;
         true
     }
@@ -279,7 +323,19 @@ impl PolySynth {
             self.note_off(note);
             return;
         }
-        let frequency = 440.0 * 2.0_f32.powf((f32::from(note) - 69.0) / 12.0);
+        self.start_voice(note, f64::from(velocity) / 127.0);
+    }
+
+    /// Starts a MIDI 2.0 note with its original 16-bit velocity.
+    /// A zero-velocity Note On remains a Note On.
+    pub fn note_on_16(&mut self, note: u8, velocity: u16) {
+        if note <= 127 {
+            self.start_voice(note, f64::from(velocity) / f64::from(u16::MAX));
+        }
+    }
+
+    fn start_voice(&mut self, note: u8, velocity: f64) {
+        let frequency = 440.0 * 2.0_f64.powf((f64::from(note) - 69.0) / 12.0);
         let step = frequency / self.sample_rate;
         if step >= 0.5 {
             return;
@@ -305,10 +361,11 @@ impl PolySynth {
         tracker.on += 1;
         self.order += 1;
         // Reserve the full positive bend range when choosing the wavetable.
-        let max_bent_step = step * 2.0_f32.powf(BEND_SEMITONES / 12.0);
+        let max_bent_step =
+            step * 2.0_f64.powf(BEND_SEMITONES / 12.0) * if self.analog { 1.004_052 } else { 1.0 };
         let harmonic_limit = (0.499 / max_bent_step)
             .floor()
-            .clamp(1.0, (1 << (SAW_TABLES - 1)) as f32) as usize;
+            .clamp(1.0, (1 << (SAW_TABLES - 1)) as f64) as usize;
         slot.voice = Some(Voice {
             note,
             note_id,
@@ -316,7 +373,7 @@ impl PolySynth {
             phase: 0.0,
             step,
             saw_table: harmonic_limit.ilog2() as usize,
-            velocity: f32::from(velocity) / 127.0,
+            velocity: f64::from(velocity) / 127.0,
             pedal_held: false,
             envelope: Envelope::Attack {
                 frame: 0,
@@ -324,6 +381,8 @@ impl PolySynth {
             },
             level: 0.0,
             filtered: 0.0,
+            detuned_phase: 0.0,
+            ladder: Ladder::default(),
             last: 0.0,
         });
     }
@@ -363,9 +422,18 @@ impl PolySynth {
     pub fn pitch_bend(&mut self, position: i16) {
         let position = position.clamp(-8192, 8191);
         let full_scale = if position < 0 { 8192.0 } else { 8191.0 };
-        let semitones = BEND_SEMITONES * f32::from(position) / full_scale;
+        self.set_bend_ratio(f64::from(position) / full_scale);
+    }
+
+    /// Applies the full 32-bit MIDI 2.0 pitch wheel around 0x80000000.
+    pub fn pitch_bend_32(&mut self, position: u32) {
+        let bend = crate::midi::centered(f64::from(position), 2_147_483_648.0, f64::from(u32::MAX));
+        self.set_bend_ratio(bend);
+    }
+
+    fn set_bend_ratio(&mut self, bend: f64) {
         self.pitch_ratio
-            .set(2.0_f32.powf(semitones / 12.0), self.fade_frames);
+            .set(2.0_f64.powf(BEND_SEMITONES * bend / 12.0), self.fade_frames);
     }
 
     /// Keeps released keys sounding until the pedal rises.
@@ -438,6 +506,26 @@ impl PolySynth {
         }
     }
 
+    /// Whether a voice or a short voice-stealing tail can still produce audio.
+    pub fn has_audio(&self) -> bool {
+        self.voices
+            .iter()
+            .any(|slot| slot.voice.is_some() || slot.tail.value != 0.0)
+    }
+
+    pub fn advance_silence(&mut self, frames: usize) {
+        debug_assert!(!self.has_audio());
+        for ramp in [
+            &mut self.filter,
+            &mut self.gain,
+            &mut self.sustain,
+            &mut self.saw_mix,
+            &mut self.pitch_ratio,
+        ] {
+            ramp.advance(frames);
+        }
+    }
+
     /// Fills normalized mono PCM without heap allocations or hardware access.
     pub fn render(&mut self, output: &mut [f32]) {
         for sample in output {
@@ -458,38 +546,59 @@ impl PolySynth {
                 }
                 let mut signal = 0.0;
                 if saw_mix < 1.0 {
-                    signal += (1.0 - saw_mix) * lookup(&self.sine_table, voice.phase);
+                    signal += (1.0 - saw_mix) * lookup(&self.tables.sine, voice.phase);
                 }
                 if saw_mix > 0.0 {
                     let offset = voice.saw_table * TABLE_SIZE;
                     signal += saw_mix
-                        * lookup(&self.saw_tables[offset..offset + TABLE_SIZE], voice.phase);
+                        * lookup(&self.tables.saw[offset..offset + TABLE_SIZE], voice.phase);
+                }
+                if self.analog {
+                    let offset = voice.saw_table * TABLE_SIZE;
+                    let oscillator_b = lookup(
+                        &self.tables.saw[offset..offset + TABLE_SIZE],
+                        voice.detuned_phase,
+                    );
+                    signal = 0.55 * signal + 0.45 * oscillator_b;
+                    voice.detuned_phase += (voice.step * pitch_ratio * 1.004_052).min(0.499_999);
+                    if voice.detuned_phase >= 1.0 {
+                        voice.detuned_phase -= 1.0;
+                    }
                 }
                 voice.phase += (voice.step * pitch_ratio).min(0.499_999);
                 if voice.phase >= 1.0 {
                     voice.phase -= 1.0;
                 }
-                voice.filtered += filter * (signal - voice.filtered);
-                voice.last = voice.filtered * voice.velocity * voice.level;
+                if self.analog {
+                    let filtered = voice.ladder.process(signal, filter);
+                    voice.last = (filtered * voice.velocity * voice.level * 0.35).tanh() / 0.35;
+                } else {
+                    voice.filtered += filter * (signal - voice.filtered);
+                    voice.last = voice.filtered * voice.velocity * voice.level;
+                }
                 mixed += voice.last;
             }
-            let scaled = mixed * gain * HEADROOM;
-            let excess = scaled.abs() - KNEE;
-            *sample = if excess > 0.0 {
-                let span = LIMIT - KNEE;
-                (KNEE + span * (excess / (span + excess))).copysign(scaled)
+            let scaled = mixed * gain * f64::from(HEADROOM);
+            let knee = f64::from(KNEE);
+            let excess = scaled.abs() - knee;
+            *sample = (if excess > 0.0 {
+                let span = f64::from(LIMIT) - knee;
+                (knee + span * (excess / (span + excess))).copysign(scaled)
             } else {
                 scaled
-            };
+            }) as f32;
         }
     }
 
-    fn frames(sample_rate: f32, ms: f32) -> u32 {
+    fn frames(sample_rate: f64, ms: f64) -> u32 {
         ((sample_rate * ms / 1_000.0).ceil() as u32).max(1)
     }
 
-    fn filter_coefficient(sample_rate: f32, cutoff: f32) -> f32 {
-        1.0 - (-TAU * cutoff.min(sample_rate * 0.45) / sample_rate).exp()
+    fn filter_coefficient(sample_rate: f64, cutoff: f64, analog: bool) -> f64 {
+        if analog {
+            return Ladder::coefficient(sample_rate, cutoff);
+        }
+        1.0 - (-std::f64::consts::TAU * cutoff.min(sample_rate * 0.45) / sample_rate).exp()
     }
 }
 
@@ -612,7 +721,7 @@ mod tests {
         synth.render(&mut [0.0; 479]);
         assert!(ramps(&synth).iter().all(|ramp| ramp.value == ramp.target));
         assert!(!synth.set_parameters(Parameters {
-            gain_db: f32::NAN,
+            gain_db: f64::NAN,
             ..parameters
         }));
         assert_eq!(synth.parameters(), parameters);
@@ -691,7 +800,7 @@ mod tests {
         }));
         synth.note_on(105, 127); // A7, 3520 Hz
         let voice = synth.voices[0].voice.as_ref().unwrap();
-        assert!(voice.step * ((1 << voice.saw_table) as f32) < 0.5);
+        assert!(voice.step * ((1 << voice.saw_table) as f64) < 0.5);
         synth.render(&mut [0.0; 5_280]);
         let mut wide = [0.0; 2_400];
         synth.render(&mut wide);

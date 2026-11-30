@@ -10,6 +10,7 @@ use crate::{Parameters, audio::MixSettings, effects::DelaySettings};
 
 const VERSION: u32 = 2;
 const MAX_BYTES: u64 = 16 * 1024;
+const BANK_COUNT: usize = 1 << 14;
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -29,6 +30,122 @@ impl OutputParameters {
 pub struct Patch {
     pub parameters: Parameters,
     pub output: OutputParameters,
+}
+
+/// The 128 MIDI program slots, validated and loaded before playback.
+pub struct ProgramBank {
+    slots: [Option<Patch>; 128],
+}
+
+impl ProgramBank {
+    /// Loads `0.json` through `127.json`. Missing slots are left empty.
+    pub fn load(directory: &Path) -> io::Result<Self> {
+        if !directory.metadata()?.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("{} is not a preset directory", directory.display()),
+            ));
+        }
+        Self::load_slots(directory)?.ok_or_else(|| no_numbered_presets(directory))
+    }
+
+    fn load_slots(directory: &Path) -> io::Result<Option<Self>> {
+        let mut slots = [None; 128];
+        for (index, slot) in slots.iter_mut().enumerate() {
+            let path = directory.join(format!("{index}.json"));
+            let bytes = match read(&path) {
+                Ok(bytes) => bytes,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => {
+                    return Err(io::Error::new(
+                        error.kind(),
+                        format!("{}: {error}", path.display()),
+                    ));
+                }
+            };
+            *slot = Some(decode_patch(&bytes).map_err(|error| {
+                io::Error::new(error.kind(), format!("{}: {error}", path.display()))
+            })?);
+        }
+        Ok(slots.iter().any(Option::is_some).then_some(Self { slots }))
+    }
+
+    /// Returns a copy of a populated slot without I/O or allocation.
+    pub fn get(&self, program: u8) -> Option<Patch> {
+        self.slots.get(usize::from(program)).copied().flatten()
+    }
+}
+
+/// A MIDI program's combined 14-bit bank number and 7-bit program number.
+#[derive(Clone, Copy)]
+pub struct ProgramAddress {
+    pub bank: u16,
+    pub program: u8,
+}
+
+/// A sparse collection of banks with constant-time lookup on the audio thread.
+pub struct ProgramBanks {
+    banks: Box<[Option<Box<ProgramBank>>]>,
+}
+
+impl ProgramBanks {
+    /// Reads numbered subdirectories (0–16383), with numbered files in the
+    /// root still accepted as bank 0.
+    pub fn load(directory: &Path) -> io::Result<Self> {
+        let entries = directory.read_dir()?;
+        let mut banks: Box<[Option<Box<ProgramBank>>]> =
+            std::iter::repeat_with(|| None).take(BANK_COUNT).collect();
+        banks[0] = ProgramBank::load_slots(directory)?.map(Box::new);
+        for entry in entries {
+            let entry = entry?;
+            if !entry.file_type()?.is_dir() {
+                continue;
+            }
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else { continue };
+            if !name.bytes().all(|byte| byte.is_ascii_digit()) {
+                continue;
+            }
+            let index = name
+                .parse::<usize>()
+                .ok()
+                .filter(|&index| index < BANK_COUNT)
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!(
+                            "{}: MIDI bank number must be 0–16383",
+                            entry.path().display()
+                        ),
+                    )
+                })?;
+            if banks[index].is_some() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("bank {index} is defined more than once"),
+                ));
+            }
+            banks[index] = Some(Box::new(ProgramBank::load(&entry.path())?));
+        }
+        if banks.iter().all(Option::is_none) {
+            return Err(no_numbered_presets(directory));
+        }
+        Ok(Self { banks })
+    }
+
+    pub fn get(&self, address: ProgramAddress) -> Option<Patch> {
+        self.banks
+            .get(usize::from(address.bank))?
+            .as_ref()?
+            .get(address.program)
+    }
+}
+
+fn no_numbered_presets(directory: &Path) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidInput,
+        format!("{} contains no numbered presets", directory.display()),
+    )
 }
 
 #[derive(Deserialize, Serialize)]
@@ -145,7 +262,7 @@ mod tests {
             save(
                 &path,
                 Parameters {
-                    cutoff_hz: f32::NAN,
+                    cutoff_hz: f64::NAN,
                     ..modified
                 }
             )

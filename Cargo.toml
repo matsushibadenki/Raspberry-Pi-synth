@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+piano-engine = { path = "engines/piano" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tempfile = "3"
@@ -11,6 +12,7 @@ tempfile = "3"
 [target.'cfg(target_os = "linux")'.dependencies]
 alsa = "0.12.1"
 libc = "0.2"
+nix = { version = "0.31", default-features = false, features = ["ioctl"] }
 rtrb = "0.3"
 getrandom = "0.4"
 tiny_http = "0.12"

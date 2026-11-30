@@ -141,6 +141,11 @@ pub fn decode(event: &Event<'_>, channel: u8) -> Option<Message> {
                 value: control.value as u8,
             })
         }
+        EventType::Pgmchange => {
+            let control = event.get_data::<EvCtrl>()?;
+            (control.channel == channel && (0..=127).contains(&control.value))
+                .then_some(Message::ProgramChange(control.value as u8))
+        }
         EventType::Pitchbend => {
             let control = event.get_data::<EvCtrl>()?;
             (control.channel == channel && (-8192..=8191).contains(&control.value))
