@@ -85,6 +85,7 @@ struct FunctionBlock {
     direction: &'static str,
     active: bool,
     midi1_only: bool,
+    midi_ci_version: Option<u8>,
     groups: Option<Vec<u8>>,
 }
 
@@ -216,6 +217,7 @@ fn query_block(control: &File, device: i32, id: u8) -> nix::Result<FunctionBlock
         },
         active: info.active != 0,
         midi1_only: info.flags & 0x03 != 0,
+        midi_ci_version: (info.midi_ci_version != 0).then_some(info.midi_ci_version),
         groups,
     })
 }

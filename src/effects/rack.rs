@@ -1258,6 +1258,26 @@ pub struct EffectRack {
 }
 
 impl EffectRack {
+    /// Prepared heap storage, including processor histories and preset slots.
+    pub fn buffer_bytes(&self) -> usize {
+        let histories: usize = self
+            .steps
+            .iter()
+            .map(|step| match &step.processor {
+                Processor::Chorus(effect) => effect.buffer_bytes(),
+                Processor::Reverb(effect) => size_of::<SkyReverb>() + effect.buffer_bytes(),
+                Processor::Echo(effect) => effect.buffer_bytes(),
+                Processor::Loop(effect) => effect.buffer_bytes(),
+                Processor::Ring(_) => size_of::<Ring>(),
+                Processor::Mixer(_) | Processor::Through => 0,
+            })
+            .sum();
+        histories
+            + std::mem::size_of_val(&*self.steps)
+            + self.program_keys.capacity() * size_of::<u32>()
+            + self.program_values.capacity() * size_of::<GraphControls>()
+    }
+
     pub fn apply_control(&mut self, number: u8, value: crate::midi::ControlValue) {
         let on = value.is_on();
         if let 102..=104 = number {

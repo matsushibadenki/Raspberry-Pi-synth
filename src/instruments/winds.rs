@@ -8,7 +8,8 @@ use super::woodwinds::Woodwind;
 const VOICES: usize = 8;
 const MIN_BEND_RATIO: f64 = 0.890_898_718;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum WindModel {
     Flute,
     Clarinet,

@@ -8,6 +8,80 @@ cargo run --release --locked --bin synth -- \
 
 [サンプラーの録音・編集・再生 / Sampler recording, editing, and playback / 采样器录音、编辑与播放](sampler.md)
 
+## Live MIDI routes
+
+```sh
+target/release/synth --ump /dev/snd/umpC1D0 hw:CARD=USB,DEV=0 \
+  --live-route 0:1 piano --live-route 1:2 sampler samples/bank.json \
+  --sample-rate 384000 --pcm-format s32 --monitor
+```
+
+```sh
+target/release/synth 20:0 hw:CARD=USB,DEV=0 \
+  --live-route 0:1 piano --live-route 0:2 sampler samples/bank.json --monitor
+```
+
+**日本語**　機器名とバンクのパスを置き換えて使います。`--live-route グループ:チャンネル 音源名` をルートごとに指定し、`sampler` の直後にはバンクJSONを指定します。UMPのグループは0〜15、ALSA Sequencerは0、チャンネルはどちらも1〜16です。UMPでは従来の `--ump-route` を併用でき、そのルートは全体の `--instrument` と `--sample-bank` を使います。
+
+各ルートは起動時に準備され、同じWAVは共有します。同じ音程を同時に弾いても、Note Off、CC、ピッチベンドは受信ルートだけに作用します。`--program-bank` を指定した場合、Program Changeはそのルートの音源にプリセットを適用します。最初に指定したルートがパネル操作とソング録音の入力です。パネルを使う場合は先頭に `basic` または `analog` を指定します。ソングトラックにはライブ入力と異なるアドレスを割り当てます。`--rhythm` はサンプラールートで再生します。SSHトンネル経由の `GET /api/v1/snapshot` で `routes[].instrument`、グループ、チャンネル、発音数、選択中のプログラムを確認できます。
+
+**English**　Replace the device names and bank path in the examples. Repeat `--live-route GROUP:CHANNEL INSTRUMENT`, with the bank JSON immediately after `sampler`. UMP accepts groups 0–15, ALSA Sequencer uses group 0, and both use channels 1–16. On UMP, additional `--ump-route` entries inherit the global `--instrument` and `--sample-bank`.
+
+Routes are prepared at startup and share decoded WAVs. Note Off, CC and pitch bend affect the receiving route, including when routes play the same note. With `--program-bank`, Program Change applies a preset to that route’s instrument. The first live route receives panel controls and supplies notes for song recording. Select `basic` or `analog` first when using the panel. Assign song tracks distinct addresses. A `--rhythm` pattern plays on sampler routes. Read `routes[].instrument` alongside the group, channel, voice count and selected program via `GET /api/v1/snapshot` over the SSH tunnel.
+
+**简体中文**　请替换示例中的设备名和采样库路径。为每个路由指定 `--live-route 组:通道 音源`，在 `sampler` 后紧跟采样库 JSON。UMP 的组范围为 0–15，ALSA Sequencer 使用组 0，两者的通道均为 1–16。UMP 还可以使用原有的 `--ump-route`，这些路由继承全局 `--instrument` 和 `--sample-bank`。
+
+系统在启动时准备各路由并共享已解码的 WAV。即使多个路由演奏相同音高，Note Off、CC 和弯音也只作用于收到消息的路由。指定 `--program-bank` 后，Program Change 将预设应用到该路由的音源。首条实时路由接收面板操作并为歌曲录音提供音符。使用面板时将 `basic` 或 `analog` 设为首条路由。请为歌曲轨道分配独立地址。`--rhythm` 节奏型在采样器路由上播放。通过 SSH 隧道访问 `GET /api/v1/snapshot`，可在 `routes[].instrument` 查看各路由音源，并查看组、通道、发音数和选中的程序。
+
+**Basic / Analog output level**
+
+- 日本語　ベロシティを二重に正規化していた処理を修正しました。旧版で作ったプリセットを初めて鳴らす際は、再生機器の音量を下げてから調整してください。
+- English　Basic and analog voices now normalize velocity once. Start with a low playback volume when first using presets created with the previous gain behavior.
+- 简体中文　基础与模拟音源现在只对力度归一化一次。首次使用旧版音色时，请先调低播放设备的音量，再按需调整。
+
+## MPE lower zone
+
+```sh
+target/release/synth 20:0 hw:CARD=USB,DEV=0 \
+  --instrument analog --mpe-lower 8 --sample-rate 384000 --pcm-format s32 --monitor
+```
+
+**日本語**　MPEコントローラーをLower Zoneに設定し、上の例ではチャンネル1をマネージャー、2〜9をメンバーにします。`--mpe-lower N` は起動時のメンバー数（0〜15）です。先頭ライブルートのチャンネル1に `basic` または `analog` を指定してください。ALSA Sequencerと、UMP上のMIDI 1.0 Channel Voiceメッセージに対応します。ゾーン外のチャンネルには別の音源を割り当てられます。
+
+メンバーのピッチベンドの初期値は±48半音、CC74は64を中心に音色のカットオフを1/8〜8倍、チャンネルプレッシャーは発音ゲインを1〜2倍にします。ベンドは5 ms、カットオフとゲインは10 msで平滑化します。マネージャーのベンド（±2半音）、サステインペダル、Program Changeはゾーン全体に作用します。ゾーン全体で8ボイスを共有し、同一メンバーで重ねた音には同じ表現がかかります。発音前のコントローラー値も反映します。モニターの `routes[].mpe_lower_members` で設定を確認できます。ソング録音は従来のノート・ベロシティ・ゲート形式です。
+
+**English**　Set the controller to the lower zone. The example uses channel 1 as manager and channels 2–9 as members. Set `--mpe-lower N` to the initial size (0–15) and select `basic` or `analog` on channel 1 of the first live route. Use ALSA Sequencer or MIDI 1.0 Channel Voice packets over UMP. Channels outside the zone remain available for other live instruments.
+
+Member pitch bend defaults to ±48 semitones. CC74 scales the patch cutoff from 1/8 to 8 times its value, centered at 64. Channel pressure scales note gain from 1 to 2. Bend ramps take 5 ms and cutoff and gain ramps take 10 ms. Manager bend (±2 semitones), sustain and Program Change affect the zone. The zone shares eight voices. Notes held on the same member share expression, including controller values sent before Note On. Read the configured size in `routes[].mpe_lower_members`. Song recording retains its note, velocity and gate format.
+
+**简体中文**　将控制器设为下部区域。示例中通道 1 为管理通道，通道 2–9 为成员通道。`--mpe-lower N` 指定初始成员数（0–15）。请在首条实时路由的通道 1 上选择 `basic` 或 `analog`。支持 ALSA Sequencer 和 UMP 上的 MIDI 1.0 通道语音消息。区域外的通道仍可分配其他音源。
+
+成员通道的默认弯音范围为 ±48 个半音。CC74 以 64 为中心，将音色截止频率缩放至 1/8–8 倍。通道压力将发音增益缩放至 1–2 倍。弯音平滑时间为 5 ms，截止频率与增益为 10 ms。管理通道的弯音（±2 个半音）、延音踏板和 Program Change 作用于整个区域。全区共用八个声部，同一成员通道上按住的音符共享表情，起音前发送的控制值也会生效。通过 `routes[].mpe_lower_members` 查看区域大小。歌曲录音沿用音符、力度和门长格式。
+
+### Controller configuration during playback
+
+| MIDI channel | CC101 | CC100 | CC6 | Result |
+| --- | ---: | ---: | ---: | --- |
+| 1 | 0 | 6 | 8 | Enable members on channels 2–9 |
+| 1 | 0 | 0 | 12 | Set manager pitch bend to ±12 semitones |
+| 2 | 0 | 0 | 24 | Set pitch bend on all active members to ±24 semitones |
+| 1 | 0 | 6 | 0 | Disable the lower zone |
+
+**日本語**　表の各行は、同じチャンネルで左から順に送る3つのMIDI CCです。`--mpe-lower 0` で起動すると、コントローラーからの設定を待ちます。RPN 6を受理するたびにベンド幅はマネージャー±2半音、メンバー±48半音に戻ります。RPN 0は0〜96半音を整数で指定します。ほかのライブルートやソングトラックをまたぐ拡張は拒否され、元の構成で演奏が続きます。縮小で外れたメンバーの音は5 msでフェードします。
+
+**English**　Send the three CCs in each row from left to right on the indicated channel. Start with `--mpe-lower 0` to wait for the controller to activate the zone. Each accepted RPN 6 restores the manager/member bend defaults of ±2/±48 semitones. RPN 0 takes whole semitones from 0 to 96. A live route or song track limits expansion to the free channels before it. A rejected request preserves the active configuration. Notes on removed members fade over 5 ms.
+
+**简体中文**　在指定通道上从左到右发送每行的三个 CC。使用 `--mpe-lower 0` 启动可等待控制器启用区域。每次接受 RPN 6 都会将管理与成员通道的弯音范围恢复为 ±2 和 ±48 个半音。RPN 0 接受 0–96 个整数半音。若扩展会占用其他实时路由或歌曲轨道，则保留原配置。缩小区域时，被移除成员上的音符在 5 ms 内淡出。
+
+| Monitor field | 日本語 | English | 简体中文 |
+| --- | --- | --- | --- |
+| `routes[].mpe_lower_members` | 現在のメンバー数 | Active members | 当前成员数 |
+| `routes[].mpe.capacity` | 拡張できるメンバー数の上限 | Available member channels | 可用成员数上限 |
+| `routes[].mpe.manager_bend_semitones` / `member_bend_semitones` | ベンド幅（半音） | Bend ranges in semitones | 弯音范围（半音） |
+| `routes[].mpe.rejected_zone_changes` | 容量を超えた要求の累計 | Requests exceeding capacity | 超出容量的请求总数 |
+
+[MIDI Association MPE specification](https://midi.org/mpe-midi-polyphonic-expression)
+
 ## 日本語
 
 Pi 5 で実行し、MIDI ポート名と DAC 名を環境に合わせて変更してください。UMP 入力では同じ音源とエフェクトのオプションを `--ump` に追加できます。音源は起動時に選択され、各 UMP ルートが独立した状態を持ちます。

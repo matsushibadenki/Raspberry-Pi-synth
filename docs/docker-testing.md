@@ -48,6 +48,8 @@ cargo run --release --locked --bin synth -- \
   --midi-names "Controller name" "Port name" hw:CARD=USB,DEV=0 --midi-channel 2
 ```
 
+[MIDI-CI Discovery の出力 / MIDI-CI Discovery output / MIDI-CI Discovery 输出](midi-ci.md)
+
 `--list-devices` は MIDI 送信ポートとネイティブ PCM 出力を JSON で表示します。 `--probe-pcm` は指定した出力で成立するステレオ PCM のサンプルレートと形式の組を、再生を開始せずに調べます。MIDI 機器は表示されたクライアント名・ポート名で選択でき、再接続時にポート番号が変わっても同じ名前の組を探します。送信チャンネルの既定値は 1 です。
 
 `--list-devices` lists MIDI source ports and native PCM outputs as JSON. `--probe-pcm` checks supported stereo rate and format pairs without starting playback. Select a MIDI device by its displayed client and port names to reconnect across address changes. The default MIDI channel is 1.
@@ -101,6 +103,27 @@ Run on the Pi 5 with ALSA Sequencer `/dev/snd/seq`, a USB DAC that supports both
 
 在 Pi 5 上运行。需要 ALSA Sequencer `/dev/snd/seq`、支持两种采样率的 USB DAC，以及空闲的 TCP 8765 端口。脚本先测 48 kHz，再测 384 kHz。两次均使用同一锯齿波预设和 PCM 格式，保持 8 音，同时每秒发送 50 条 CC74 扫描截止频率。默认每个采样率运行 30 分钟。用 `--seconds 10 --cooldown 0` 快速检查连接。
 
+サンプラーで比較するには `--sample-bank /path/to/bank.json` を追加します。両レートで同じバンクを使い、ノート48・52・55・59・62・65・69・72をベロシティ100で保持できるループを割り当てます。エフェクトありの比較には `--effects-graph /path/to/graph.json` を追加し、別の出力ディレクトリを指定します。
+
+Add `--sample-bank /path/to/bank.json` for the sampler workload. Map sustained loops at velocity 100 on notes 48, 52, 55, 59, 62, 65, 69 and 72. Both rates use the same bank. For a processed run, add `--effects-graph /path/to/graph.json` and select a new output directory.
+
+追加 `--sample-bank /path/to/bank.json` 可比较采样器负载。为音符 48、52、55、59、62、65、69、72 分配可在力度 100 下持续播放的循环，两种采样率使用同一采样库。测量启用效果器时追加 `--effects-graph /path/to/graph.json`，并指定新的输出目录。
+
+| Snapshot / CSV | 日本語 · English · 简体中文 |
+| --- | --- |
+| `midi_rejected` | 飽和時に投入できなかったイベント数 / Events refused while the queue was full or recovering / 队列饱和或恢复期间未能入队的事件数 |
+| `midi_recovery_discards` | 飽和・入力オーバーランからの復旧で破棄した受理済みイベント数 / Accepted events discarded during overflow recovery / 溢出恢复时丢弃的已接收事件数 |
+| `midi_pcm_restart_discards` | PCM再開時に期限切れとなったイベント数 / Stale events discarded after PCM restart / PCM 重启后丢弃的过期事件数 |
+| `midi_input_overruns` | ALSAが通知した入力オーバーランの回数 / Input overrun reports from ALSA, counted per report / ALSA 报告的输入溢出次数 |
+| `render_max_us` | スナップショット間のブロック処理最大時間（µs、PCM変換を含む、書き込み待ちは除く） / Peak block time between snapshots in µs, including PCM encoding and excluding write waits / 两次快照间的最大音频块耗时（µs，含 PCM 转换，不含写入等待） |
+| `period_us` (CSV) | 実効周期（µs）。APIのフレーム数とレートから算出 / Negotiated period in µs from API frames and rate / 根据 API 中的帧数和采样率计算的实际周期（µs） |
+
+MIDIの値はAPI・CSVでは起動後の累計、負荷測定の `summary.json` では開始時からの差分です。CSVの `snapshot_sequence` で取得した区間を識別できます。 `observed_render_max_us` は取得した区間の最大値です。
+
+MIDI counters are cumulative in the API and CSV. The load summary reports deltas from the starting snapshot. CSV rows identify the sampled interval by `snapshot_sequence`. The summary’s `observed_render_max_us` covers the snapshots collected.
+
+API 与 CSV 中的 MIDI 指标为启动后的累计值，负载汇总记录相对起始快照的增量。CSV 的 `snapshot_sequence` 标识采样区间，汇总的 `observed_render_max_us` 为已采集快照中的最大值。
+
 | ファイル / File / 文件 | 内容 / Contents |
 | --- | --- |
 | `environment.json` | Pi の機種・OS・デバイス / Pi, OS, devices / Pi 型号、系统及设备 |
@@ -126,11 +149,11 @@ For latency, append `--latency-midi 28:0 --capture-device hw:CARD=CAPTURE,DEV=0`
 python3 scripts/pi-compare.py latency capture.wav --csv latency.csv
 ```
 
-既存の16 bitステレオ WAV も解析できます。しきい値は両試験で共通に保ちます。100件の中央値・p95 を集計し、負荷試験は xrun 0 件、遅延測定は p95 ≤ 20 ms が目標です。試験器を指定しない場合、集計の `latency` は `null` です。
+既存の16 bitステレオ WAV も解析できます。しきい値は両試験で共通に保ちます。100件の中央値・p95 を集計し、負荷試験は8音を維持し、xrun・MIDI破棄・入力オーバーランがすべて0件、遅延測定は p95 ≤ 20 ms が目標です。試験器を指定しない場合、集計の `latency` は `null` です。
 
-The same analyzer accepts an existing 16-bit stereo WAV. Keep thresholds consistent across both rates. It reports median and nearest-rank p95 over the matched events. The load target is zero xruns, and the latency target is p95 ≤ 20 ms over 100 events. Without a fixture, the report records `latency: null`.
+The same analyzer accepts an existing 16-bit stereo WAV. Keep thresholds consistent across both rates. It reports median and nearest-rank p95 over the matched events. The load target is eight sustained voices with zero xruns, MIDI discards and reported input overruns, and the latency target is p95 ≤ 20 ms over 100 events. Without a fixture, the report records `latency: null`.
 
-也可分析已有的 16 bit 立体声 WAV。两种采样率使用相同阈值。脚本汇总匹配事件的中位数与最近秩 p95。负载目标为零次 xrun，延迟目标为 100 次事件的 p95 ≤ 20 ms。未配置测试装置时，报告记为 `latency: null`。
+也可分析已有的 16 bit 立体声 WAV。两种采样率使用相同阈值。脚本汇总匹配事件的中位数与最近秩 p95。负载目标是持续八音，xrun、MIDI 丢弃及输入溢出报告均为零，延迟目标为 100 次事件的 p95 ≤ 20 ms。未配置测试装置时，报告记为 `latency: null`。
 
 [Raspberry Pi temperature monitoring](https://www.raspberrypi.com/documentation/computers/config_txt.html#monitoring-core-temperature)
 

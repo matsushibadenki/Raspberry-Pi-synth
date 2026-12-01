@@ -10,6 +10,7 @@ pub mod hardware;
 pub mod midi;
 mod poly;
 pub mod preset;
+pub mod rhythm;
 pub mod sampler;
 pub mod ump;
 pub use poly::{Parameters, PolySynth, VOICE_COUNT, Waveform};

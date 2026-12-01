@@ -2,7 +2,66 @@
 
 use crate::{Parameters, PolySynth, Waveform};
 
-/// MIDI messages for a single selected channel.
+/// Channel-independent MIDI clock and transport messages.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Transport {
+    Clock,
+    Start,
+    Continue,
+    Stop,
+    SongPosition(u16),
+}
+
+impl Transport {
+    pub(crate) fn decode(status: u8, low: u8, high: u8) -> Option<Self> {
+        match status {
+            0xf2 if low < 128 && high < 128 => {
+                Some(Self::SongPosition(u16::from(high) << 7 | u16::from(low)))
+            }
+            0xf8 => Some(Self::Clock),
+            0xfa => Some(Self::Start),
+            0xfb => Some(Self::Continue),
+            0xfc => Some(Self::Stop),
+            _ => None,
+        }
+    }
+}
+
+/// Channel voice messages used for MIDI 1.0 MPE member expression.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MemberEvent {
+    NoteOn { note: u8, velocity: u8 },
+    NoteOff(u8),
+    Bend(i16),
+    Timbre(u8),
+    Pressure(u8),
+    RegisteredControl { number: u8, value: u8 },
+    ResetControllers,
+    AllNotesOff,
+    AllSoundOff,
+}
+
+impl MemberEvent {
+    pub fn from_midi(message: Message) -> Option<Self> {
+        Some(match message {
+            Message::NoteOn { note, velocity: 0 } | Message::NoteOff(note) => Self::NoteOff(note),
+            Message::NoteOn { note, velocity } => Self::NoteOn { note, velocity },
+            Message::PitchBend(value) => Self::Bend(value),
+            Message::ControlChange { number: 74, value } => Self::Timbre(value),
+            Message::ChannelPressure(value) => Self::Pressure(value),
+            Message::ControlChange {
+                number: number @ (6 | 98..=101),
+                value,
+            } => Self::RegisteredControl { number, value },
+            Message::ControlChange { number: 121, .. } => Self::ResetControllers,
+            Message::ControlChange { number: 120, .. } => Self::AllSoundOff,
+            Message::ControlChange { number: 123, .. } => Self::AllNotesOff,
+            _ => return None,
+        })
+    }
+}
+
+/// MIDI messages from a selected channel or its associated transport.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Message {
     NoteOn {
@@ -35,10 +94,16 @@ pub enum Message {
     },
     /// Signed wheel position, from -8192 to 8191, with zero at center.
     PitchBend(i16),
+    ChannelPressure(u8),
+    MpeMember {
+        channel: u8,
+        event: MemberEvent,
+    },
     /// Unsigned MIDI 2.0 wheel position with 0x80000000 at center.
     Midi2PitchBend(u32),
     /// Clears held input state and fades voices after input loss.
     InputReset,
+    Transport(Transport),
 }
 
 /// Raw controller values, kept at the sender's original resolution.
@@ -147,6 +212,12 @@ impl PolySynth {
             // Release timing is defined by the patch rather than release velocity.
             Message::Midi2NoteOff { note, .. } => self.note_off(note),
             Message::ProgramChange(_) | Message::Midi2ProgramChange { .. } => {}
+            Message::ControlChange {
+                number: number @ (6 | 98..=101),
+                value,
+            } if value <= 127 => {
+                self.manager_control(number, value);
+            }
             Message::ControlChange { number, value } if value <= 127 => {
                 self.control_change(number, ControlValue::Midi1(value));
             }
@@ -157,6 +228,8 @@ impl PolySynth {
             Message::PitchBend(position) => self.pitch_bend(position),
             Message::Midi2PitchBend(position) => self.pitch_bend_32(position),
             Message::InputReset => self.release(),
+            Message::MpeMember { channel, event } => self.apply_member(channel, event),
+            Message::ChannelPressure(_) | Message::Transport(_) => {}
         }
     }
 
@@ -167,6 +240,7 @@ impl PolySynth {
             121 => {
                 self.set_sustain_pedal(false);
                 self.pitch_bend(0);
+                self.reset_member_controllers();
                 return;
             }
             123 => return self.all_notes_off(),

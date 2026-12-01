@@ -1,7 +1,9 @@
 //! Instrument voicings for the shared bowed-string model.
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum StringModel {
+    #[serde(rename = "strings")]
     Section,
     Violin,
     Viola,

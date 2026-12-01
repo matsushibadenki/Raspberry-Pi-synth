@@ -1,5 +1,7 @@
+mod mpe;
 use crate::instruments::analog::Ladder;
 use crate::ramp::Ramp;
+use mpe::{Member, VoiceExpression};
 use serde::{Deserialize, Serialize};
 use std::f32::consts::{PI, TAU};
 
@@ -9,7 +11,6 @@ const SAW_TABLES: usize = 10;
 const LIMIT: f32 = 0.95;
 const KNEE: f32 = 0.8;
 const HEADROOM: f32 = 0.25;
-const BEND_SEMITONES: f64 = 2.0;
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -88,6 +89,7 @@ struct Voice {
     step: f64,
     saw_table: usize,
     velocity: f64,
+    expression: Option<VoiceExpression>,
     pedal_held: bool,
     envelope: Envelope,
     level: f64,
@@ -187,6 +189,13 @@ pub struct PolySynth {
     analog: bool,
     voices: [VoiceSlot; VOICE_COUNT],
     notes: [NoteOrder; 128],
+    members: Box<[Member]>,
+    active_members: u8,
+    manager_range: u8,
+    member_range: u8,
+    manager_wheel: f64,
+    manager_rpn: mpe::Rpn,
+    rejected_zones: u64,
     order: u64,
     tables: &'static WaveTables,
     parameters: Parameters,
@@ -231,6 +240,13 @@ impl PolySynth {
                 tail: Ramp::new(0.0),
             }),
             notes: [NoteOrder::default(); 128],
+            members: Box::default(),
+            active_members: 0,
+            manager_range: 2,
+            member_range: 48,
+            manager_wheel: 0.0,
+            manager_rpn: mpe::Rpn::default(),
+            rejected_zones: 0,
             order: 0,
             tables: WAVE_TABLES.get_or_init(|| WaveTables {
                 sine: std::array::from_fn(|frame| (TAU * frame as f32 / TABLE_SIZE as f32).sin()),
@@ -270,6 +286,18 @@ impl PolySynth {
 
         let previous = self.parameters;
         if parameters.cutoff_hz != previous.cutoff_hz {
+            for expr in self
+                .voices
+                .iter_mut()
+                .filter_map(|slot| slot.voice.as_mut()?.expression.as_mut())
+            {
+                expr.set_cutoff(
+                    self.sample_rate,
+                    parameters.cutoff_hz,
+                    self.analog,
+                    self.smooth_frames,
+                );
+            }
             self.filter.set(
                 Self::filter_coefficient(self.sample_rate, parameters.cutoff_hz, self.analog),
                 self.smooth_frames,
@@ -323,23 +351,29 @@ impl PolySynth {
             self.note_off(note);
             return;
         }
-        self.start_voice(note, f64::from(velocity) / 127.0);
+        self.start_voice(note, f64::from(velocity) / 127.0, None);
     }
 
     /// Starts a MIDI 2.0 note with its original 16-bit velocity.
     /// A zero-velocity Note On remains a Note On.
     pub fn note_on_16(&mut self, note: u8, velocity: u16) {
         if note <= 127 {
-            self.start_voice(note, f64::from(velocity) / f64::from(u16::MAX));
+            self.start_voice(note, f64::from(velocity) / f64::from(u16::MAX), None);
         }
     }
 
-    fn start_voice(&mut self, note: u8, velocity: f64) {
+    fn start_voice(&mut self, note: u8, velocity: f64, member: Option<usize>) {
         let frequency = 440.0 * 2.0_f64.powf((f64::from(note) - 69.0) / 12.0);
         let step = frequency / self.sample_rate;
         if step >= 0.5 {
             return;
         }
+        let member_bend = if member.is_some() {
+            (f64::from(self.member_range) / 12.0).exp2()
+        } else {
+            1.0
+        };
+        let saw_table = Self::saw_table_at_step(step * self.max_global_ratio() * member_bend);
         let slot = self
             .voices
             .iter_mut()
@@ -356,24 +390,32 @@ impl PolySynth {
             slot.tail = Ramp::new(slot.tail.value + stolen.last);
             slot.tail.set(0.0, self.fade_frames);
         }
-        let tracker = &mut self.notes[usize::from(note)];
+        let expression = member.map(|index| {
+            VoiceExpression::new(
+                index,
+                &self.members[index],
+                self.sample_rate,
+                self.parameters.cutoff_hz,
+                self.analog,
+            )
+        });
+        let notes = match member {
+            Some(index) => &mut self.members[index].notes,
+            None => &mut self.notes,
+        };
+        let tracker = &mut notes[usize::from(note)];
         let note_id = tracker.on;
         tracker.on += 1;
         self.order += 1;
-        // Reserve the full positive bend range when choosing the wavetable.
-        let max_bent_step =
-            step * 2.0_f64.powf(BEND_SEMITONES / 12.0) * if self.analog { 1.004_052 } else { 1.0 };
-        let harmonic_limit = (0.499 / max_bent_step)
-            .floor()
-            .clamp(1.0, (1 << (SAW_TABLES - 1)) as f64) as usize;
         slot.voice = Some(Voice {
             note,
             note_id,
             started: self.order,
             phase: 0.0,
             step,
-            saw_table: harmonic_limit.ilog2() as usize,
-            velocity: f64::from(velocity) / 127.0,
+            saw_table,
+            velocity,
+            expression,
             pedal_held: false,
             envelope: Envelope::Attack {
                 frame: 0,
@@ -387,10 +429,50 @@ impl PolySynth {
         });
     }
 
+    fn max_global_ratio(&self) -> f64 {
+        let detune = if self.analog { 1.004_052 } else { 1.0 };
+        let limit = (f64::from(self.manager_range) / 12.0).exp2();
+        detune
+            * limit
+                .max(self.pitch_ratio.value)
+                .max(self.pitch_ratio.target)
+    }
+
+    fn saw_table_at_step(max_step: f64) -> usize {
+        let harmonics = (0.499 / max_step)
+            .floor()
+            .clamp(1.0, (1 << (SAW_TABLES - 1)) as f64) as usize;
+        harmonics.ilog2() as usize
+    }
+
+    fn update_saw_tables(&mut self) {
+        let global = self.max_global_ratio();
+        let member_limit = (f64::from(self.member_range) / 12.0).exp2();
+        for voice in self
+            .voices
+            .iter_mut()
+            .filter_map(|slot| slot.voice.as_mut())
+        {
+            // Include outstanding ramps and the frozen expression of released keys.
+            let bend = voice.expression.as_ref().map_or(1.0, |expr| {
+                member_limit.max(expr.bend.value).max(expr.bend.target)
+            });
+            voice.saw_table = Self::saw_table_at_step(voice.step * global * bend);
+        }
+    }
+
     /// Matches the oldest outstanding Note On for this pitch, including
     /// Note Ons whose voices have since been stolen.
     pub fn note_off(&mut self, note: u8) {
-        let Some(tracker) = self.notes.get_mut(usize::from(note)) else {
+        self.release_note(note, None);
+    }
+
+    fn release_note(&mut self, note: u8, member: Option<usize>) {
+        let notes = match member {
+            Some(index) => &mut self.members[index].notes,
+            None => &mut self.notes,
+        };
+        let Some(tracker) = notes.get_mut(usize::from(note)) else {
             return;
         };
         if tracker.off == tracker.on {
@@ -404,6 +486,7 @@ impl PolySynth {
             .filter_map(|slot| slot.voice.as_mut())
             .find(|voice| {
                 voice.note == note
+                    && voice.expression.as_ref().map(|expr| expr.member) == member
                     && voice.note_id == note_id
                     && !voice.pedal_held
                     && !matches!(voice.envelope, Envelope::Release { .. })
@@ -418,7 +501,7 @@ impl PolySynth {
         }
     }
 
-    /// Changes pitch by up to two semitones with a 5 ms ramp.
+    /// Applies the manager bend range (two semitones by default) with a 5 ms ramp.
     pub fn pitch_bend(&mut self, position: i16) {
         let position = position.clamp(-8192, 8191);
         let full_scale = if position < 0 { 8192.0 } else { 8191.0 };
@@ -432,8 +515,11 @@ impl PolySynth {
     }
 
     fn set_bend_ratio(&mut self, bend: f64) {
-        self.pitch_ratio
-            .set(2.0_f64.powf(BEND_SEMITONES * bend / 12.0), self.fade_frames);
+        self.manager_wheel = bend;
+        self.pitch_ratio.set(
+            (f64::from(self.manager_range) * bend / 12.0).exp2(),
+            self.fade_frames,
+        );
     }
 
     /// Keeps released keys sounding until the pedal rises.
@@ -459,6 +545,9 @@ impl PolySynth {
 
     /// Releases all keys, honoring the sustain pedal and patch release time.
     pub fn all_notes_off(&mut self) {
+        for member in &mut self.members {
+            member.notes.fill(NoteOrder::default());
+        }
         self.notes.fill(NoteOrder::default());
         for voice in self
             .voices
@@ -480,6 +569,10 @@ impl PolySynth {
     pub fn release(&mut self) {
         self.sustain_pedal = false;
         self.pitch_bend(0);
+        self.manager_rpn = mpe::Rpn::default();
+        for member in &mut self.members {
+            member.reset();
+        }
         self.notes.fill(NoteOrder::default());
         self.order += 1;
         for slot in &mut self.voices {
@@ -493,12 +586,17 @@ impl PolySynth {
     /// Clears all voices and tails immediately when there is no PCM stream.
     pub fn reset_voices(&mut self) {
         self.sustain_pedal = false;
+        self.manager_wheel = 0.0;
         self.pitch_ratio = Ramp::new(1.0);
         self.all_sound_off();
+        self.reset_member_controllers();
     }
 
     /// Silences all voices immediately, preserving controller positions.
     pub fn all_sound_off(&mut self) {
+        for member in &mut self.members {
+            member.notes.fill(NoteOrder::default());
+        }
         self.notes.fill(NoteOrder::default());
         for slot in &mut self.voices {
             slot.voice = None;
@@ -544,6 +642,15 @@ impl PolySynth {
                     slot.voice = None;
                     continue;
                 }
+                let (pitch_ratio, filter, velocity) = if let Some(expr) = &mut voice.expression {
+                    (
+                        pitch_ratio * expr.bend.tick(),
+                        expr.filter.tick(),
+                        voice.velocity * expr.gain.tick(),
+                    )
+                } else {
+                    (pitch_ratio, filter, voice.velocity)
+                };
                 let mut signal = 0.0;
                 if saw_mix < 1.0 {
                     signal += (1.0 - saw_mix) * lookup(&self.tables.sine, voice.phase);
@@ -571,10 +678,10 @@ impl PolySynth {
                 }
                 if self.analog {
                     let filtered = voice.ladder.process(signal, filter);
-                    voice.last = (filtered * voice.velocity * voice.level * 0.35).tanh() / 0.35;
+                    voice.last = (filtered * velocity * voice.level * 0.35).tanh() / 0.35;
                 } else {
                     voice.filtered += filter * (signal - voice.filtered);
-                    voice.last = voice.filtered * voice.velocity * voice.level;
+                    voice.last = voice.filtered * velocity * voice.level;
                 }
                 mixed += voice.last;
             }

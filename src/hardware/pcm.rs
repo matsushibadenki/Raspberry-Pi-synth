@@ -5,7 +5,7 @@ use alsa::pcm::{Access, Format, HwParams, IO, PCM};
 use alsa::{Direction, ValueOr};
 use serde::Serialize;
 
-use crate::audio::StereoFrame;
+use crate::audio::{StereoFrame, StereoFrame64};
 
 pub const DEFAULT_RATE: u32 = 48_000;
 pub const CHANNELS: usize = 2;
@@ -68,14 +68,25 @@ impl Encoding {
         self.encode(frames.iter().copied(), output);
     }
 
-    fn encode(self, source: impl ExactSizeIterator<Item = StereoFrame>, output: &mut [u8]) {
+    pub fn stereo_frames_f64(self, frames: &[StereoFrame64], output: &mut [u8]) {
+        self.encode(frames.iter().copied(), output);
+    }
+
+    fn encode<T: Into<f64>>(
+        self,
+        source: impl ExactSizeIterator<Item = [T; 2]>,
+        output: &mut [u8],
+    ) {
         let bytes = self.sample_bytes();
-        let maximum = f64::from(i32::MAX >> (32 - 8 * bytes));
+        let scale = match self {
+            Self::S32 => 2_147_483_648.0,
+            _ => f64::from(i32::MAX >> (32 - 8 * bytes)),
+        };
         debug_assert_eq!(output.len(), source.len() * self.frame_bytes());
         for (samples, frame) in source.zip(output.chunks_exact_mut(self.frame_bytes())) {
             for (sample, channel) in samples.into_iter().zip(frame.chunks_exact_mut(bytes)) {
                 let packed =
-                    ((f64::from(sample.clamp(-1.0, 1.0)) * maximum).round() as i32).to_le_bytes();
+                    ((sample.into().clamp(-1.0, 1.0) * scale).round() as i32).to_le_bytes();
                 channel.copy_from_slice(&packed[..bytes]);
             }
         }

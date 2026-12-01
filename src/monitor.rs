@@ -6,7 +6,9 @@ use raspberry_pi_synth::ump::RouteAddress;
 use raspberry_pi_synth::{
     Parameters,
     effects::{EffectEdit, EffectGraph, EffectStatus, ImportOptions, MAX_EFFECT_IMPORT_BYTES},
+    instruments::InstrumentKind,
     preset::{OutputParameters, ProgramAddress},
+    rhythm::PlaybackStatus,
 };
 use rtrb::{Consumer, Producer, PushError, RingBuffer};
 use serde::{Deserialize, Serialize};
@@ -635,13 +637,54 @@ pub struct Status {
     pub pcm_connected: bool,
     pub active_voices: usize,
     pub xruns: u64,
+    pub midi_rejected: u64,
+    pub midi_recovery_discards: u64,
+    pub midi_pcm_restart_discards: u64,
+    pub midi_input_overruns: u64,
+    pub render_max_us: Option<f64>,
     pub sample_rate_hz: Option<u32>,
     pub period_frames: Option<usize>,
     pub pcm_format: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mix_scenes: Option<MixSceneStatus>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub groovebox_playback: Option<PlaybackStatus>,
+}
+
+#[derive(Clone, Copy, Serialize)]
+pub struct MixSceneStatus {
+    pub edit_section: Option<usize>,
+    pub assigned_scene: Option<u8>,
+    pub last_recalled: Option<usize>,
+    pub queued: Option<usize>,
+    pub selected: Option<usize>,
+    pub occupied: [bool; 8],
+}
+
+#[derive(Clone, Copy, Serialize)]
+pub struct TrackMixStatus {
+    pub index: usize,
+    pub gain_db: f64,
+    pub pan: f64,
+    pub muted: bool,
+    pub solo: bool,
+    pub effective_muted: bool,
+}
+
+#[derive(Clone, Copy, Serialize)]
+pub struct MpeStatus {
+    pub capacity: u8,
+    pub manager_bend_semitones: u8,
+    pub member_bend_semitones: u8,
+    pub rejected_zone_changes: u64,
 }
 
 #[derive(Clone, Copy, Default, Serialize)]
 pub struct RouteStatus {
+    pub instrument: InstrumentKind,
+    pub mpe_lower_members: u8,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mpe: Option<MpeStatus>,
     pub group: u8,
     pub channel: u8,
     pub active_voices: usize,
@@ -649,6 +692,8 @@ pub struct RouteStatus {
     pub program_number: Option<u8>,
     #[serde(skip)]
     pub effects: Option<EffectStatus>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub track_mix: Option<TrackMixStatus>,
 }
 
 #[derive(Serialize)]
@@ -1046,9 +1091,16 @@ mod tests {
             pcm_connected: false,
             active_voices: 0,
             xruns: 3,
+            midi_rejected: 0,
+            midi_recovery_discards: 0,
+            midi_pcm_restart_discards: 0,
+            midi_input_overruns: 0,
+            render_max_us: None,
             sample_rate_hz: None,
             period_frames: None,
             pcm_format: None,
+            mix_scenes: None,
+            groovebox_playback: None,
         };
         let start = Instant::now();
         publisher.publish(start - Duration::from_secs(4), |_| {

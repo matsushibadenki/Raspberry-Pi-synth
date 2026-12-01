@@ -87,6 +87,22 @@ pub struct SkyReverb {
 }
 
 impl SkyReverb {
+    pub fn buffer_bytes(&self) -> usize {
+        let tanks = self
+            .tanks
+            .iter()
+            .map(|tank| tank.samples.capacity() * size_of::<f32>())
+            .sum::<usize>();
+        tanks
+            + self.color.as_ref().map_or(0, |color| {
+                color.predelay.capacity() * size_of::<StereoFrame>()
+                    + color
+                        .shimmer
+                        .as_ref()
+                        .map_or(0, |shimmer| shimmer.line.capacity() * size_of::<f32>())
+            })
+    }
+
     pub fn new(rate: u32, mix: f64, decay_seconds: f64) -> Option<Self> {
         if !(44_100..=384_000).contains(&rate)
             || !(0.0..=1.0).contains(&mix)

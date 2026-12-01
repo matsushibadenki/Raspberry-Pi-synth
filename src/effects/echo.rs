@@ -44,6 +44,10 @@ pub(super) struct Echo {
 }
 
 impl Echo {
+    pub(super) fn buffer_bytes(&self) -> usize {
+        self.line.capacity() * size_of::<StereoFrame>()
+    }
+
     pub(super) fn new(
         rate: u32,
         mode: Mode,

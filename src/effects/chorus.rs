@@ -27,6 +27,10 @@ const PHASE_LENGTH: usize = 1 << PHASE_BITS;
 static LFO: std::sync::OnceLock<[f32; 1 << TABLE_BITS]> = std::sync::OnceLock::new();
 
 impl DimensionChorus {
+    pub fn buffer_bytes(&self) -> usize {
+        self.line.capacity() * size_of::<StereoFrame>()
+    }
+
     pub fn new(rate: u32, mix: f64) -> Option<Self> {
         if !(44_100..=384_000).contains(&rate) || !(0.0..=1.0).contains(&mix) {
             return None;

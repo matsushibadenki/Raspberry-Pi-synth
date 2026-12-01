@@ -5,7 +5,8 @@ use crate::{audio::StereoFrame, ramp::Ramp};
 const VOICES: usize = 8;
 const MODES: usize = 8;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum PercussionModel {
     Timpani,
     SnareDrum,

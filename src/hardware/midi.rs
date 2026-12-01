@@ -7,7 +7,13 @@ use alsa::seq::{
 };
 use serde::Serialize;
 
-use crate::midi::Message;
+use crate::midi::{Message, Transport};
+use crate::ump::RouteAddress;
+
+mod ci;
+mod ci_message;
+mod ci_property;
+pub use ci::discover as discover_ci;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct InputName {
@@ -130,43 +136,67 @@ pub fn connect(selection: &mut InputSelector) -> alsa::Result<Connection> {
 
 /// Decodes performance messages on the selected zero-based MIDI channel.
 pub fn decode(event: &Event<'_>, channel: u8) -> Option<Message> {
-    match event.get_type() {
-        EventType::Controller => {
-            let control = event.get_data::<EvCtrl>()?;
-            (control.channel == channel
-                && control.param <= 127
-                && (0..=127).contains(&control.value))
-            .then_some(Message::ControlChange {
-                number: control.param as u8,
-                value: control.value as u8,
-            })
+    let (address, message) = decode_routed(event)?;
+    (matches!(message, Message::Transport(_)) || address.channel() == channel).then_some(message)
+}
+
+/// MIDI 1.0 uses group zero. Transport is group-wide, just as on UMP input.
+pub fn decode_routed(event: &Event<'_>) -> Option<(RouteAddress, Message)> {
+    let (channel, message) = match event.get_type() {
+        EventType::Clock => (0, Message::Transport(Transport::Clock)),
+        EventType::Start => (0, Message::Transport(Transport::Start)),
+        EventType::Continue => (0, Message::Transport(Transport::Continue)),
+        EventType::Stop => (0, Message::Transport(Transport::Stop)),
+        EventType::Songpos => {
+            let value = event.get_data::<EvCtrl>()?.value;
+            if !(0..=0x3fff).contains(&value) {
+                return None;
+            }
+            (0, Message::Transport(Transport::SongPosition(value as u16)))
         }
-        EventType::Pgmchange => {
+        EventType::Controller
+        | EventType::Pgmchange
+        | EventType::Pitchbend
+        | EventType::Chanpress => {
             let control = event.get_data::<EvCtrl>()?;
-            (control.channel == channel && (0..=127).contains(&control.value))
-                .then_some(Message::ProgramChange(control.value as u8))
-        }
-        EventType::Pitchbend => {
-            let control = event.get_data::<EvCtrl>()?;
-            (control.channel == channel && (-8192..=8191).contains(&control.value))
-                .then_some(Message::PitchBend(control.value as i16))
+            let message = match event.get_type() {
+                EventType::Controller
+                    if control.param <= 127 && (0..=127).contains(&control.value) =>
+                {
+                    Message::ControlChange {
+                        number: control.param as u8,
+                        value: control.value as u8,
+                    }
+                }
+                EventType::Pgmchange if (0..=127).contains(&control.value) => {
+                    Message::ProgramChange(control.value as u8)
+                }
+                EventType::Chanpress if (0..=127).contains(&control.value) => {
+                    Message::ChannelPressure(control.value as u8)
+                }
+                EventType::Pitchbend if (-8192..=8191).contains(&control.value) => {
+                    Message::PitchBend(control.value as i16)
+                }
+                _ => return None,
+            };
+            (control.channel, message)
         }
         EventType::Noteon | EventType::Noteoff => {
             let note = event.get_data::<EvNote>()?;
-            if note.channel != channel || note.note > 127 || note.velocity > 127 {
+            if note.note > 127 || note.velocity > 127 {
                 return None;
             }
-            Some(
-                if event.get_type() == EventType::Noteon && note.velocity != 0 {
-                    Message::NoteOn {
-                        note: note.note,
-                        velocity: note.velocity,
-                    }
-                } else {
-                    Message::NoteOff(note.note)
-                },
-            )
+            let message = if event.get_type() == EventType::Noteon && note.velocity != 0 {
+                Message::NoteOn {
+                    note: note.note,
+                    velocity: note.velocity,
+                }
+            } else {
+                Message::NoteOff(note.note)
+            };
+            (note.channel, message)
         }
-        _ => None,
-    }
+        _ => return None,
+    };
+    Some((RouteAddress::new(0, channel)?, message))
 }

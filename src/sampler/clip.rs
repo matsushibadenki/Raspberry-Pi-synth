@@ -1,72 +1,152 @@
 use super::{StereoFrame, invalid};
-use std::{io, ops::Range, path::Path};
+use std::{io, ops::Range, path::Path, sync::OnceLock};
+
+pub(super) trait Sample: Copy {
+    fn normalized(self) -> f64;
+    fn from_normalized(value: f64) -> Self;
+}
+
+impl Sample for f32 {
+    fn normalized(self) -> f64 {
+        f64::from(self)
+    }
+    fn from_normalized(value: f64) -> Self {
+        value as f32
+    }
+}
+
+impl Sample for i32 {
+    fn normalized(self) -> f64 {
+        f64::from(self) / 2_147_483_648.0
+    }
+    fn from_normalized(value: f64) -> Self {
+        (value * 2_147_483_648.0).round() as i32
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(super) enum Samples {
+    Float(Vec<StereoFrame>),
+    Pcm32(Vec<[i32; 2]>),
+}
+
+impl Samples {
+    fn len(&self) -> usize {
+        match self {
+            Self::Float(v) => v.len(),
+            Self::Pcm32(v) => v.len(),
+        }
+    }
+}
 
 /// An owned mono (duplicated) or stereo clip at its original sample rate.
 #[derive(Debug, Clone)]
 pub struct Clip {
     rate: u32,
-    frames: Vec<StereoFrame>,
+    pub(super) samples: Samples,
+    float_view: OnceLock<Vec<StereoFrame>>,
 }
 
 impl Clip {
     pub fn new(rate: u32, frames: Vec<StereoFrame>) -> io::Result<Self> {
-        if !(1..=384_000).contains(&rate)
-            || frames.iter().flatten().any(|sample| !sample.is_finite())
-        {
-            return Err(invalid("invalid clip rate or non-finite sample"));
+        if frames.iter().flatten().any(|x| !x.is_finite()) {
+            return Err(invalid("non-finite clip sample"));
         }
-        Ok(Self { rate, frames })
+        Self::from_samples(rate, Samples::Float(frames))
+    }
+
+    pub fn from_pcm32(rate: u32, frames: Vec<[i32; 2]>) -> io::Result<Self> {
+        Self::from_samples(rate, Samples::Pcm32(frames))
+    }
+
+    fn from_samples(rate: u32, samples: Samples) -> io::Result<Self> {
+        if !(1..=384_000).contains(&rate) {
+            return Err(invalid("invalid clip rate"));
+        }
+        Ok(Self {
+            rate,
+            samples,
+            float_view: OnceLock::new(),
+        })
     }
 
     pub fn sample_rate(&self) -> u32 {
         self.rate
     }
-
-    pub fn frames(&self) -> &[StereoFrame] {
-        &self.frames
+    pub fn frame_count(&self) -> usize {
+        self.samples.len()
     }
 
-    /// Keeps the half-open range and discards the rest. Editing is offline.
+    /// Compatibility Float32 view. For integer clips the first call allocates offline.
+    pub fn frames(&self) -> &[StereoFrame] {
+        match &self.samples {
+            Samples::Float(frames) => frames,
+            Samples::Pcm32(frames) => self.float_view.get_or_init(|| {
+                frames
+                    .iter()
+                    .map(|frame| frame.map(|x| x.normalized() as f32))
+                    .collect()
+            }),
+        }
+    }
+
+    /// Borrow the original signed PCM32 words without decoding or allocation.
+    pub fn pcm32_frames(&self) -> Option<&[[i32; 2]]> {
+        match &self.samples {
+            Samples::Pcm32(frames) => Some(frames),
+            _ => None,
+        }
+    }
+
     pub fn trim(&mut self, range: Range<usize>) -> io::Result<()> {
         self.validate(&range)?;
-        self.frames.truncate(range.end);
-        self.frames.drain(..range.start);
+        fn trim<T>(frames: &mut Vec<T>, range: Range<usize>) {
+            frames.truncate(range.end);
+            frames.drain(..range.start);
+        }
+        self.float_view.take();
+        match &mut self.samples {
+            Samples::Float(v) => trim(v, range),
+            Samples::Pcm32(v) => trim(v, range),
+        }
         Ok(())
     }
 
-    /// Removes the half-open range and joins the surrounding audio.
     pub fn cut(&mut self, range: Range<usize>) -> io::Result<()> {
-        self.validate(&range)?;
-        self.frames.drain(range);
-        Ok(())
+        self.cut_with_crossfade(range, 0)
     }
 
-    /// Removes a range and blends the adjacent audio over the given number
-    /// of frames. The resulting clip is shorter by the cut and the overlap.
     pub fn cut_with_crossfade(&mut self, range: Range<usize>, overlap: usize) -> io::Result<()> {
         self.validate(&range)?;
-        if overlap > range.start || overlap > self.frames.len() - range.end {
+        if overlap > range.start || overlap > self.frame_count() - range.end {
             return Err(invalid("cut crossfade exceeds the surrounding audio"));
         }
-        let left = range.start - overlap;
-        for i in 0..overlap {
-            let amount = (i + 1) as f32 / (overlap + 1) as f32;
-            self.frames[left + i] =
-                super::interpolate(self.frames[left + i], self.frames[range.end + i], amount);
+        fn cut<T: Sample>(frames: &mut Vec<[T; 2]>, range: Range<usize>, overlap: usize) {
+            let left = range.start - overlap;
+            for i in 0..overlap {
+                let amount = (i + 1) as f64 / (overlap + 1) as f64;
+                frames[left + i] =
+                    super::interpolate(frames[left + i], frames[range.end + i], amount)
+                        .map(T::from_normalized);
+            }
+            frames.drain(range.start..range.end + overlap);
         }
-        self.frames.drain(range.start..range.end + overlap);
+        self.float_view.take();
+        match &mut self.samples {
+            Samples::Float(v) => cut(v, range, overlap),
+            Samples::Pcm32(v) => cut(v, range, overlap),
+        }
         Ok(())
     }
 
     fn validate(&self, range: &Range<usize>) -> io::Result<()> {
-        if range.start <= range.end && range.end <= self.frames.len() {
+        if range.start <= range.end && range.end <= self.frame_count() {
             Ok(())
         } else {
             Err(invalid("edit range outside clip"))
         }
     }
 
-    /// Reads standard RIFF/WAVE PCM or IEEE float. Mono is duplicated.
     pub fn read_wav(path: impl AsRef<Path>) -> io::Result<Self> {
         Self::read_wav_limited(path.as_ref(), usize::MAX)
     }
@@ -82,39 +162,46 @@ impl Clip {
         if count > limit {
             return Err(invalid("sample bank exceeds its decoded frame limit"));
         }
-        let mut frames = Vec::new();
-        frames.try_reserve_exact(count).map_err(io::Error::other)?;
-        match spec.sample_format {
-            SampleFormat::Int => {
-                if !matches!(spec.bits_per_sample, 8 | 16 | 24 | 32) {
-                    return Err(invalid("unsupported WAV PCM bit depth"));
-                }
-                let scale = (1_u64 << (spec.bits_per_sample - 1)) as f32;
-                read_frames(
-                    &mut frames,
-                    reader
-                        .samples::<i32>()
-                        .map(|sample| sample.map(|x| x as f32 / scale)),
-                    spec.channels,
-                    count,
-                )?;
+        match (spec.sample_format, spec.bits_per_sample) {
+            (SampleFormat::Int, 32) => Self::from_pcm32(
+                spec.sample_rate,
+                read_frames(reader.samples::<i32>(), spec.channels, count)?,
+            ),
+            (SampleFormat::Int, bits @ (8 | 16 | 24)) => {
+                let scale = (1u32 << (bits - 1)) as f32;
+                Self::new(
+                    spec.sample_rate,
+                    read_frames(
+                        reader.samples::<i32>().map(|x| x.map(|s| s as f32 / scale)),
+                        spec.channels,
+                        count,
+                    )?,
+                )
             }
-            SampleFormat::Float => {
-                read_frames(&mut frames, reader.samples(), spec.channels, count)?
-            }
+            (SampleFormat::Float, 32) => Self::new(
+                spec.sample_rate,
+                read_frames(reader.samples::<f32>(), spec.channels, count)?,
+            ),
+            _ => Err(invalid("unsupported WAV sample format")),
         }
-        Self::new(spec.sample_rate, frames)
     }
 
-    /// Writes stereo IEEE float WAV without quantization. The destination is
-    /// replaced only after the complete file has been finalized.
+    /// Writes stereo Float32 WAV (the original export API).
     pub fn write_wav(&self, path: impl AsRef<Path>) -> io::Result<()> {
-        let path = path.as_ref();
+        self.write(path.as_ref(), false)
+    }
+
+    /// Retains signed PCM32 on integer takes; other clips use Float32.
+    pub fn write_native_wav(&self, path: impl AsRef<Path>) -> io::Result<()> {
+        self.write(path.as_ref(), self.pcm32_frames().is_some())
+    }
+
+    fn write(&self, path: &Path, integer: bool) -> io::Result<()> {
         let directory = path
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or(Path::new("."));
-        if self.frames.len() > (u32::MAX as usize - 128) / 8 {
+        if self.frame_count() > (u32::MAX as usize - 128) / 8 {
             return Err(invalid("clip exceeds RIFF/WAVE size limit"));
         }
         let mut temporary = tempfile::NamedTempFile::new_in(directory)?;
@@ -125,12 +212,32 @@ impl Clip {
                     channels: 2,
                     sample_rate: self.rate,
                     bits_per_sample: 32,
-                    sample_format: hound::SampleFormat::Float,
+                    sample_format: if integer {
+                        hound::SampleFormat::Int
+                    } else {
+                        hound::SampleFormat::Float
+                    },
                 },
             )
             .map_err(wav_error)?;
-            for &sample in self.frames.iter().flatten() {
-                writer.write_sample(sample).map_err(wav_error)?;
+            match &self.samples {
+                Samples::Pcm32(frames) if integer => {
+                    for &x in frames.iter().flatten() {
+                        writer.write_sample(x).map_err(wav_error)?;
+                    }
+                }
+                Samples::Pcm32(frames) => {
+                    for &x in frames.iter().flatten() {
+                        writer
+                            .write_sample(x.normalized() as f32)
+                            .map_err(wav_error)?;
+                    }
+                }
+                Samples::Float(frames) => {
+                    for &x in frames.iter().flatten() {
+                        writer.write_sample(x).map_err(wav_error)?;
+                    }
+                }
             }
             writer.finalize().map_err(wav_error)?;
         }
@@ -139,12 +246,13 @@ impl Clip {
     }
 }
 
-fn read_frames(
-    frames: &mut Vec<StereoFrame>,
-    mut samples: impl Iterator<Item = hound::Result<f32>>,
+fn read_frames<T: Copy>(
+    mut samples: impl Iterator<Item = hound::Result<T>>,
     channels: u16,
     count: usize,
-) -> io::Result<()> {
+) -> io::Result<Vec<[T; 2]>> {
+    let mut frames = Vec::new();
+    frames.try_reserve_exact(count).map_err(io::Error::other)?;
     let mut next = || {
         samples
             .next()
@@ -156,7 +264,7 @@ fn read_frames(
         let right = if channels == 2 { next()? } else { left };
         frames.push([left, right]);
     }
-    Ok(())
+    Ok(frames)
 }
 
 fn wav_error(error: hound::Error) -> io::Error {
@@ -166,43 +274,76 @@ fn wav_error(error: hound::Error) -> io::Error {
     }
 }
 
-/// Captures PCM from any source into preallocated storage. The source and the
-/// recorder can run on the capture thread. Finalizing and WAV I/O are offline.
+/// Bounded, preallocated PCM recording buffer. WAV I/O is offline.
 pub struct Recorder {
     rate: u32,
-    frames: Vec<StereoFrame>,
+    samples: Samples,
     limit: usize,
 }
 
 impl Recorder {
     pub fn new(rate: u32, max_frames: usize) -> io::Result<Self> {
-        if !(1..=384_000).contains(&rate) || max_frames == 0 {
+        Self::allocate(rate, max_frames, false)
+    }
+
+    pub fn new_pcm32(rate: u32, max_frames: usize) -> io::Result<Self> {
+        Self::allocate(rate, max_frames, true)
+    }
+
+    fn allocate(rate: u32, limit: usize, integer: bool) -> io::Result<Self> {
+        if !(1..=384_000).contains(&rate) || limit == 0 {
             return Err(invalid("invalid recording rate or capacity"));
         }
-        let mut frames = Vec::new();
-        frames
-            .try_reserve_exact(max_frames)
-            .map_err(io::Error::other)?;
+        let samples = if integer {
+            let mut v = Vec::new();
+            v.try_reserve_exact(limit).map_err(io::Error::other)?;
+            Samples::Pcm32(v)
+        } else {
+            let mut v = Vec::new();
+            v.try_reserve_exact(limit).map_err(io::Error::other)?;
+            Samples::Float(v)
+        };
         Ok(Self {
             rate,
-            frames,
-            limit: max_frames,
+            limit,
+            samples,
         })
     }
 
-    /// Returns the number of frames accepted. A short write means the
-    /// recording reached its configured capacity.
     pub fn record(&mut self, frames: &[StereoFrame]) -> usize {
         let count = frames.len().min(self.remaining());
-        self.frames.extend_from_slice(&frames[..count]);
+        match &mut self.samples {
+            Samples::Float(v) => v.extend_from_slice(&frames[..count]),
+            Samples::Pcm32(v) => v.extend(
+                frames[..count]
+                    .iter()
+                    .map(|f| f.map(|x| i32::from_normalized(f64::from(x)))),
+            ),
+        }
+        count
+    }
+
+    pub fn record_pcm32(&mut self, frames: &[[i32; 2]]) -> usize {
+        let count = frames.len().min(self.remaining());
+        match &mut self.samples {
+            Samples::Pcm32(v) => v.extend_from_slice(&frames[..count]),
+            Samples::Float(v) => v.extend(
+                frames[..count]
+                    .iter()
+                    .map(|f| f.map(|x| x.normalized() as f32)),
+            ),
+        }
         count
     }
 
     pub fn remaining(&self) -> usize {
-        self.limit - self.frames.len()
+        self.limit - self.samples.len()
     }
 
     pub fn finish(self) -> io::Result<Clip> {
-        Clip::new(self.rate, self.frames)
+        match self.samples {
+            Samples::Float(v) => Clip::new(self.rate, v),
+            Samples::Pcm32(v) => Clip::from_pcm32(self.rate, v),
+        }
     }
 }

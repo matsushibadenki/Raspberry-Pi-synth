@@ -39,11 +39,21 @@ USB MIDI → ALSA Sequencer or UMP → Bounded event queue → Rust engine and e
 
 [ALSA PCM reference](https://alsa.alsa-project.org/alsa-doc/alsa-lib/pcm.html) · [ALSA Sequencer reference](https://www.alsa-project.org/alsa-doc/alsa-lib/seq.html)
 
+Sequence up to eight tracks, record MIDI loops, and assign a mix scene to each song section. You can also queue a scene for the next pattern boundary using the internal clock or MIDI Clock. [Groovebox controls and song format](docs/groovebox.md)
+
 ## Instruments and effects
+
+Assign a piano and sampler to separate channels with `--live-route 0:1 piano --live-route 0:2 sampler samples/bank.json`. Each route has its own voices, controllers and program selection. [Live MIDI route examples](docs/instruments.md#live-midi-routes)
+
+Use `--mpe-lower 8` with the basic or analog synth for independent finger pitch, brightness and pressure on channels 2–9. Channel 1 controls the whole zone. Use `--mpe-lower 0` for controller-led setup, RPN 6 to size the zone and RPN 0 to set the bend ranges. [MPE setup](docs/instruments.md#mpe-lower-zone)
+
+The eight-voice sampler supports 384 kHz stereo recording and playback with signed 32-bit PCM. [Sampler setup and WAV formats](docs/sampler.md)
 
 Select piano, spectral synthesis, bowed strings, analog synth, winds, or orchestral percussion with `--instrument`. Use `--effects-graph` to load a Synth patch graph and reconfigure it during playback. [Instrument options and MIDI CC](docs/instruments.md) · [Effects graphs and live reload](docs/effects-graph.md)
 
 ## Raspberry Pi validation
+
+Use the Pi comparison script for eight-note runs at 48 and 384 kHz. Pass `--sample-bank` to use a sampler bank and optionally `--effects-graph` to include effects. The CSV records MIDI loss counters, peak block render time and the negotiated PCM period alongside xruns, CPU and temperature. [Benchmark and metric definitions](docs/docker-testing.md#pi-5-benchmark)
 
 1. List devices with `aplay -l` and `aconnect -l` or use `--list-devices`. Start with 48 kHz stereo, a 128-frame period, and a three-period buffer. Record the values ALSA accepts. A 128-frame period takes about 2.67 ms at 48 kHz. Measure end-to-end latency separately.
 2. Run eight sustained notes with continuous CC for 30 minutes. The initial target is zero xruns. If playback is unstable, repeat with a 256-frame period and compare latency and stability.
@@ -52,4 +62,4 @@ Select piano, spectral synthesis, bowed strings, analog synth, winds, or orchest
 
 ## Roadmap
 
-[Implementation stages and completion criteria](docs/roadmap.md)
+[Architecture review and priorities](docs/architecture-review.md#english) · [Implementation stages and completion criteria](docs/roadmap.md#english)

@@ -82,6 +82,10 @@ pub struct StereoDelay {
 }
 
 impl StereoDelay {
+    pub fn buffer_bytes(&self) -> usize {
+        self.line.capacity() * size_of::<StereoFrame>()
+    }
+
     /// Supports sample rates through 384 kHz and delay times of 1–2000 ms.
     pub fn new(sample_rate: u32, settings: DelaySettings) -> Option<Self> {
         if !(1..=384_000).contains(&sample_rate) || !settings.is_valid() {
@@ -131,6 +135,10 @@ impl StereoDelay {
 
     pub fn has_tail(&self) -> bool {
         self.nonzero_frames != 0
+    }
+
+    pub fn is_bypassed(&self) -> bool {
+        self.mix.value == 0.0 && self.mix.target == 0.0 && !self.has_tail()
     }
 
     pub fn advance_silence(&mut self, frames: usize) {
@@ -224,16 +232,28 @@ impl StereoDelay {
 /// Applies the same gain to both channels to preserve their stereo balance.
 /// Peaks at or below 0.95 pass through; larger peaks approach 0.99.
 pub fn limit_peaks(frames: &mut [StereoFrame]) {
-    const KNEE: f32 = 0.95;
-    const SPAN: f32 = 0.04;
     for frame in frames {
         let peak = frame[0].abs().max(frame[1].abs());
-        if peak > KNEE {
-            let excess = peak - KNEE;
-            let limited = KNEE + SPAN * (excess / (SPAN + excess));
-            let gain = limited / peak;
+        if peak > 0.95 {
+            let gain = limiting_gain(f64::from(peak)) as f32;
             frame[0] *= gain;
             frame[1] *= gain;
         }
     }
+}
+
+pub fn limit_peaks_f64(frames: &mut [[f64; 2]]) {
+    for frame in frames {
+        let peak = frame[0].abs().max(frame[1].abs());
+        if peak > 0.95 {
+            let gain = limiting_gain(peak);
+            frame[0] *= gain;
+            frame[1] *= gain;
+        }
+    }
+}
+
+fn limiting_gain(peak: f64) -> f64 {
+    let excess = peak - 0.95;
+    (0.95 + 0.04 * (excess / (0.04 + excess))) / peak
 }

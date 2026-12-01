@@ -4,7 +4,7 @@
 
 ## 日本語
 
-[システム設計](../README.md) · [Docker テスト手順](docker-testing.md)
+[設計レビューと今後の方針](architecture-review.md#日本語) · [Docker テスト手順](docker-testing.md)
 
 | 進捗 | 実装順 | 完了条件 |
 | --- | --- | --- |
@@ -56,15 +56,56 @@
 | ⭕️ [Pending] | 金管の実機検証 | Pi 5 の384 kHzで CPU 負荷、xrun、発音遅延を測定し、録音と比較する。 |
 | 🟢 [Done] | 44. 打楽器の共鳴と奏法 | ティンパニ、スネアドラム、バスドラム、シンバルに打点・打撃強度に応じた共鳴、ロール、ミュートを追加する。 [操作方法](instruments.md) |
 | ⭕️ [Pending] | 打楽器の実機検証 | Pi 5 の384 kHzでロール中の CPU 負荷、xrun、発音遅延を測定し、録音と比較する。 |
-| 🟠 [Next] | 楽器別の校正と奏法 | 弦の共鳴と奏法を実録で校正し、木管の運指と音色を校正し、金管の音色を校正し、打楽器の共鳴と減衰を録音と比較して校正する。 |
+| 🔴 [Later] | 楽器別の校正と奏法 | 弦の共鳴と奏法を実録で校正し、木管の運指と音色を校正し、金管の音色を校正し、打楽器の共鳴と減衰を録音と比較して校正する。 |
 | ⭕️ [Pending] | オーケストラ音源の実機検証 | Pi 5 の48／384 kHzで音程・音色・同時発音・xrun・MIDI遅延を測定する。 |
 | 🟢 [Done] | 45. サンプラーの再生・録音・編集 | 起動時の WAV 読み込み、キーとベロシティ割り当て、ループ、8音再生、ALSA 録音とカット編集を Rust ライブラリに追加する。 [操作方法](sampler.md) |
 | ⭕️ [Pending] | サンプラーの実機検証 | Pi 5 の384 kHzで同時発音、ループ、CPU負荷、xrun、録音入出力を確認する。 |
-| 🔴 [Later] | リズムマシンライブラリ | パターン、ステップ、テンポ、スウィングを扱い、既存の MIDI ルートとサンプル位置に合わせて発音できる Rust ライブラリを実装する。 |
+| 🟢 [Done] | 46. リズムマシンライブラリ | パターン、テンポ、スウィングを追加し、既存 MIDI ルートのサンプラーを PCM フレーム位置でトリガーする。 [操作方法](rhythm.md) |
+| ⭕️ [Pending] | リズムマシンの実機検証 | Pi 5 の384 kHzで内外クロックの発音タイミング、CPU負荷、xrunを測定する。 |
+| 🟢 [Done] | 47. リズムマシンの外部同期 | ALSA MIDI と UMP から MIDI Clock、Start、Continue、Stop、Song Position Pointer を受信する。 [操作方法](rhythm.md) |
 | ⭕️ [Pending] | グラフの実機検証 | Pi 5 で重ね録りと並列エフェクトを動かし、48／384 kHz の CPU 負荷・xrun・MIDI 遅延を測定する。 |
 | ⭕️ [Pending] | 実機での動作と性能 | 48 kHz を基準に、384 kHz 対応 USB DAC の `hw:` 出力で実効レート・形式を確認する。各レートで8音＋連続 CC＋監視を30分間動かし、xrun 0 件と発音遅延 p95 ≤ 20 ms を目標にする。384 kHz の初期周期は1024フレーム。必要に応じて2048で再測定する。USB の再接続、SSH のアクセス制限、温度、CPU 負荷も確認する。 |
+| 🟢 [Done] | 48. MIDI-CI Discovery | `--list-devices` で対応カテゴリと応答元を表示する。 [操作方法](midi-ci.md) |
+| ⭕️ [Pending] | MIDI-CI 実機検証 | MIDI 1.0／UMP 機器からの応答と演奏中の MIDI・PCM への影響を確認する。 |
+| 🟢 [Done] | 49. MIDI-CI Profile Inquiry | 対応機器の有効・無効なプロファイルを応答スコープごとに `--list-devices` へ表示する。 [操作方法](midi-ci.md#プロファイルの状態--profile-states--配置文件状态) |
+| ⭕️ [Pending] | MIDI-CI Profile Inquiry の実機検証 | MIDI 1.0／UMP 機器でプロファイル状態と演奏時の影響を確認する。 |
+| 🟢 [Done] | 50. MIDI-CI Property Exchange 第1段階 | 交換能力と DeviceInfo を読み取り専用で取得して `--list-devices` に表示する。 [操作方法](midi-ci.md) |
+| 🟢 [Done] | 51. MIDI-CI Property Exchange 第2段階 | ResourceList と読み取り可能な ChannelList を取得し、一覧ごとの結果を `--list-devices` に表示する。 [操作方法](midi-ci.md) |
+| 🟢 [Done] | 52. MIDI-CI Property Exchange 第3段階 | 公開された ProgramList を読み取り、音色名とバンク／プログラム番号を表示する。 [操作方法](midi-ci.md#programlist) |
+| 🟢 [Done] | 53. サンプラーの鍵盤マッピング | 基準音と鍵盤範囲、ゾーン別の発音・消音時間、MIDI ピッチベンドを追加する。 [Sampler](sampler.md) |
+| 🟢 [Done] | 54. サンプラーの ADSR | ゾーン別にディケイとサステインレベルを設定し、現在の音量からリリースする。 [操作方法](sampler.md) |
+| 🟢 [Done] | 55. サンプラーの帯域制限補間 | ダウンサンプリング時に使える窓付き sinc 補間を追加する。 [操作方法](sampler.md) |
+| 🟢 [Done] | 56. GPIO 物理パネル | エンコーダ・ボタンと OLED を追加する。GPIO、画面更新、音声処理は別々に動かす。 [配線と操作](panel.md) |
+| ⭕️ [Pending] | パネルの実機検証 | Pi 5 で GPIO・OLED、ノブ取りこぼし、384 kHz の xrun を確認する。 |
+| 🟢 [Done] | 57. ソングモード | 内部クロックと MIDI Clock で、パターンを指定順と繰り返し回数で再生する。 [操作方法](rhythm.md) |
+| 🟢 [Done] | 58. グルーブボックスの独立トラック | 共有クロックとソングで独立音源・パターンを再生する。 [設定](groovebox.md) |
+| 🟢 [Done] | 59. トラック別 MIDI ループ録音 | ライブノートをステップに量子化し、共有ソング／MIDI Clock に同期して重ね録り・再生する。 [操作方法](groovebox.md) |
+| 🟢 [Done] | 60. MIDI ループの保存と復元 | トラック別の録音をソング JSON にバックグラウンド保存し、起動時に復元する。 [操作方法](groovebox.md) |
+| 🟢 [Done] | 61. トラック・パターン別 MIDI ループ消去 | 指定箇所の録音だけを消去し、CC89 でソング JSON に反映する。 [操作方法](groovebox.md) |
+| 🟢 [Done] | 62. トラック・パターン間の MIDI ループコピー | コピー先の録音を保護して録音を複製し、CC89 でソング JSON に保存する。 [操作方法](groovebox.md) |
+| 🟢 [Done] | 63. トラック・パターン間の MIDI ループ移動 | 録音のない移動先へ書き込んだ後に移動元だけを消去し、CC89 で保存する。 [操作方法](groovebox.md) |
+| 🟢 [Done] | 64. MIDI ループ編集のアンドゥ／リドゥ | 消去・コピー・移動を取り消し、やり直せる。結果は CC89 で保存する。 [操作方法](groovebox.md) |
+| 🟢 [Done] | 65. トラックのミュート／ソロ | 再生位置を維持して出力をフェードし、モニターに状態を出す。 [操作方法](groovebox.md) |
+| 🟢 [Done] | 66. トラックのミックス状態の保存と復元 | CC89 でミュート／ソロをソング JSON に保存し、初回発音前に復元する。 [操作方法](groovebox.md) |
+| 🟢 [Done] | 67. トラックの音量とパン | CC52・53 でエフェクト後のゲインとステレオバランスを調整し、CC89 で保存する。 [操作方法](groovebox.md) |
+| 🟢 [Done] | 68. ミックスシーン | 最大8組の全トラック設定を記憶し、即時または次のパターン先頭で呼び出す。内部・外部クロックに対応し、使用スロットと予約をモニターに表示する。 [操作方法](groovebox.md) |
+| 🟢 [Done] | 69. セクション別のミックスシーン | セクション開始と途中定位に合わせてシーンを呼び出す。リピート時は手動調整を引き継ぐ。 [操作方法](groovebox.md) |
+| 🟢 [Done] | 70. セクションのシーン割り当てをライブ編集 | CC58・59で割り当てと解除を行い、CC89でソングに保存する。 [操作方法](groovebox.md) |
+| 🟢 [Done] | 71. 再生位置の外部モニター | セクション・繰り返し・ステップとシーン割り当てを既存のスナップショットで公開し、途中定位と再生済みの位置を区別する。 [操作方法](groovebox.md) |
+| 🟢 [Done] | 72. パターン境界でセクション移動 | CC60で移動先を予約し、CC61で取り消す。内部クロックと外部MIDI Clockで同期し、モニターに予約先を表示する。 [操作方法](groovebox.md) |
+| 🟢 [Done] | 73. 384 kHz・32 bitサンプラー | PCM32の録音・編集、倍精度の8音再生とS32出力を実装。 [操作方法](sampler.md) |
+| 🟢 [Done] | 74. 演奏中の取りこぼしと音声処理時間 | 既存モニターと比較CSVで、MIDI投入失敗・復旧時の破棄・ALSA入力オーバーラン・音声ブロック処理時間の区間最大値と実際のPCM周期を確認できる。基本音源と指定バンクのサンプラーを選択できる。 |
+| 🟢 [Done] | 75. サンプルバンク共有とメモリ見積もり | ライブ入力と2トラックで同一バンクを指定すると読み込みは1回。再生状態は独立し、起動時にサンプル実体とルート別バッファの推定容量を確認できる。 |
+| 🟢 [Done] | 76. ライブルート別の音源割り当て | 異なるグループ・チャンネルにピアノとサンプラーを割り当て、Note OffとProgram Changeを独立して扱う。単一音源の起動方法とMIDI 1.0入力も利用できる。 [操作例](instruments.md#live-midi-routes) |
+| 🟢 [Done] | 77. MPEのノート別表現 | MIDI 1.0のLower Zoneで各メンバーチャンネルのピッチベンド、CC74、チャンネルプレッシャーを対応する発音へ適用する。 [演奏設定](instruments.md#mpe-lower-zone) |
+| 🟢 [Done] | 78. MPEコントローラーからの構成 | MIDI 1.0のRPN 6でLower Zoneのメンバー数、RPN 0でベンド幅を設定する。ライブルートとの衝突を防ぎ、演奏中の再構成を扱う。 |
+| 🟠 [Next] | 79. MPE Upper Zone | チャンネル16をマネージャーとして扱い、Lower Zone・既存ルートとの競合を防ぐ。 |
+| ⭕️ [Pending] | サンプラー実機測定 | Pi 5と384 kHz対応機器でS32録音・8音再生時の負荷とxrunを測定する。 |
+| ⭕️ [Pending] | MIDI ループの実機検証 | Pi 5 の384 kHzで録音・再生時の xrun、MIDI 取りこぼし、同期精度を測る。 |
+| 🔴 [Later] | 表現と接続の拡張 | 分離 PCM、CV/Gate、ネットワーク MIDI・OSC、センサー、FLAC・ストリーミング・グラニュラーを段階的に追加する。 |
+| ⭕️ [Pending] | Property Exchange の実機検証 | MIDI 1.0／UMP 機器の分割応答と演奏時の影響を確認する。 |
 | 🔴 [Later] | MIDI 2.0 | MIDI 2.0 の機器間の相互運用性を拡張する。 [MIDI Association UMP](https://midi.org/universal-midi-packet-ump-and-midi-2-0-protocol-specification) |
-| 🔴 [Later] | 操作・出力の拡張 | 物理ノブ、小型表示器、I²S DAC、エフェクト。画面を追加する場合は英語・日本語・简体中文に対応する。 |
+| 🔴 [Later] | 操作・出力の拡張 | I²S DAC と追加エフェクト。画面を追加する場合は英語・日本語・简体中文に対応する。 |
 
 ### 外部モニタリング
 
@@ -77,7 +118,7 @@
 
 ## English
 
-[System design](design.en.md) · [Docker testing guide](docker-testing.md)
+[System design](design.en.md) · [Architecture review and priorities](architecture-review.md#english) · [Docker testing guide](docker-testing.md)
 
 | Status | Implementation order | Acceptance criteria |
 | --- | --- | --- |
@@ -129,15 +170,56 @@
 | ⭕️ [Pending] | Brass validation on hardware | Measure CPU load, xruns, and note latency at 384 kHz on Pi 5 and compare with recordings. |
 | 🟢 [Done] | 44. Percussion resonance and articulation | Add strike-dependent resonance, rolls, and muting for timpani, snare drum, bass drum, and cymbal. [Usage](instruments.md) |
 | ⭕️ [Pending] | Percussion validation on hardware | Measure CPU load, xruns, and note latency during rolls at 384 kHz on Pi 5 and compare with recordings. |
-| 🟠 [Next] | Instrument calibration and articulation | Calibrate solo-string resonances and articulations against recordings. Calibrate woodwind fingering and timbre, calibrate brass timbre, and calibrate percussion resonances and decays against recordings. |
+| 🔴 [Later] | Instrument calibration and articulation | Calibrate solo-string resonances and articulations against recordings. Calibrate woodwind fingering and timbre, calibrate brass timbre, and calibrate percussion resonances and decays against recordings. |
 | ⭕️ [Pending] | Orchestral instruments on Pi 5 | Measure tuning, timbre, polyphony, xruns, and MIDI latency at 48 and 384 kHz. |
 | 🟢 [Done] | 45. Sampler playback, recording, and editing | Add startup WAV loading, key and velocity mapping, loops, eight-voice playback, ALSA capture, and clip editing. [Usage](sampler.md) |
 | ⭕️ [Pending] | Sampler validation on hardware | Check polyphony, loops, CPU load, xruns, and capture I/O on Pi 5 at 384 kHz. |
-| 🔴 [Later] | Drum machine library | Build a Rust library for patterns, steps, tempo, and swing, with sample-positioned triggers on existing MIDI routes. |
+| 🟢 [Done] | 46. Drum machine library | Add patterns, tempo, and swing with PCM frame-positioned sampler hits on existing MIDI routes. [Usage](rhythm.md) |
+| ⭕️ [Pending] | Drum machine validation on hardware | Measure hit timing on both clocks, CPU load, and xruns on Pi 5 at 384 kHz. |
+| 🟢 [Done] | 47. Drum machine synchronization | Receive MIDI Clock, Start, Continue, Stop, and Song Position Pointer over ALSA MIDI and UMP. [Usage](rhythm.md) |
 | ⭕️ [Pending] | Graph validation on Pi 5 | Measure CPU load, xruns, and MIDI latency at 48 and 384 kHz with overdubbing and parallel effects. |
 | ⭕️ [Pending] | Hardware and performance | Use 48 kHz as a baseline and verify the applied rate and format via `hw:` on a 384 kHz USB DAC. Test both rates for 30 minutes with eight voices, continuous CC, and monitoring. Target zero xruns and p95 note latency ≤ 20 ms. Start at 1024 frames at 384 kHz and retest at 2048 if needed. Verify USB reconnection and SSH access restrictions, and record CPU load and temperature. |
+| 🟢 [Done] | 48. MIDI-CI Discovery | Report advertised categories and responders with `--list-devices`. [Usage](midi-ci.md) |
+| ⭕️ [Pending] | MIDI-CI device validation | Confirm replies from MIDI 1.0 and UMP devices and measure MIDI/PCM impact during playback. |
+| 🟢 [Done] | 49. MIDI-CI Profile Inquiry | Report enabled and disabled profiles by reply scope in `--list-devices`. [Usage](midi-ci.md) |
+| ⭕️ [Pending] | MIDI-CI Profile Inquiry device validation | Confirm reported states and playback impact with MIDI 1.0 and UMP devices. |
+| 🟢 [Done] | 50. MIDI-CI Property Exchange phase 1 | Read and report Property Exchange capabilities and DeviceInfo in `--list-devices`. [Usage](midi-ci.md) |
+| 🟢 [Done] | 51. MIDI-CI Property Exchange phase 2 | Fetch ResourceList and advertised readable ChannelList with per-resource results in `--list-devices`. [Usage](midi-ci.md) |
+| 🟢 [Done] | 52. MIDI-CI Property Exchange phase 3 | Read advertised ProgramList collections and display titles and bank/program addresses. [Usage](midi-ci.md#programlist) |
+| 🟢 [Done] | 53. Sampler key mapping | Add root notes, key ranges, per-zone attack and release, and MIDI pitch bend. [Sampler](sampler.md) |
+| 🟢 [Done] | 54. Sampler ADSR | Add per-zone decay and sustain level with release from the current gain. [Usage](sampler.md) |
+| 🟢 [Done] | 55. Sampler band-limited interpolation | Add optional windowed-sinc interpolation for downsampling. [Usage](sampler.md) |
+| 🟢 [Done] | 56. GPIO front panel | Add encoder, buttons, and OLED with separate GPIO and display workers. [Wiring and operation](panel.md) |
+| ⭕️ [Pending] | Front-panel validation | Check GPIO, OLED, missed encoder steps, and 384 kHz xruns on Pi 5. |
+| 🟢 [Done] | 57. Song mode | Chain patterns with repeat counts on the internal clock or MIDI Clock. [Usage](rhythm.md) |
+| 🟢 [Done] | 58. Independent groovebox tracks | Sequence independent instruments and patterns on a shared song clock. [Usage](groovebox.md) |
+| 🟢 [Done] | 59. Per-track MIDI loop recording | Quantize live notes to steps and overdub or play them on the shared song and MIDI clock. [Usage](groovebox.md) |
+| 🟢 [Done] | 60. MIDI loop save and restore | Save per-track recordings to the song JSON on a worker and restore them at startup. [Usage](groovebox.md) |
+| 🟢 [Done] | 61. Erase MIDI loops by track and pattern | Erase selected recordings and persist the result with CC89. [Usage](groovebox.md) |
+| 🟢 [Done] | 62. Copy MIDI loops across tracks and patterns | Copy recordings to empty destinations and persist with CC89. [Usage](groovebox.md) |
+| 🟢 [Done] | 63. Move MIDI loops across tracks and patterns | Write to an empty destination before erasing the source, then persist with CC89. [Usage](groovebox.md) |
+| 🟢 [Done] | 64. Undo and redo MIDI loop edits | Undo or redo erase, copy, and move operations and persist the results with CC89. [Usage](groovebox.md) |
+| 🟢 [Done] | 65. Track mute and solo | Fade track output without interrupting the transport and expose mix flags in the monitor. [Usage](groovebox.md) |
+| 🟢 [Done] | 66. Save and restore track mix state | Save mute and solo flags with CC89 and restore them before playback. [Usage](groovebox.md) |
+| 🟢 [Done] | 67. Track gain and balance | Adjust the post-effects track mix with CC52 and CC53 and save it with CC89. [Usage](groovebox.md) |
+| 🟢 [Done] | 68. Mix scenes | Store eight full-track mixes, recall immediately or at a pattern boundary on either clock, and monitor occupied and queued slots. [Usage](groovebox.md) |
+| 🟢 [Done] | 69. Section mix scenes | Recall assigned mixes on section entry and on seek. Preserve live adjustments across repeats. [Usage](groovebox.md) |
+| 🟢 [Done] | 70. Live section scene assignments | Assign or clear a section’s scene with CC58 and CC59 and save the song with CC89. [Usage](groovebox.md) |
+| 🟢 [Done] | 71. Groovebox playback monitoring | Publish section, pass, step and assigned scene in the monitor snapshot, including the cued position after a seek. [Usage](groovebox.md) |
+| 🟢 [Done] | 72. Quantized section jumps | Queue a song section with CC60 and cancel with CC61. Follow either clock at the next pattern boundary and expose the pending destination in the monitor. [Usage](groovebox.md) |
+| 🟢 [Done] | 73. 384 kHz / 32-bit sampler | Capture and edit signed PCM32, render eight voices in double precision and drive S32 output. [Usage](sampler.md) |
+| 🟢 [Done] | 74. MIDI loss and render time | Expose rejected events, recovery discards, ALSA input overruns, interval maximum render time and actual PCM period in the monitor and comparison CSV. Allow basic synth or sampler workloads with an explicit bank. |
+| 🟢 [Done] | 75. Shared sample banks and memory estimates | Load one bank once when referenced by live input and two tracks. Keep playback state independent and report estimated unique sample storage and per-route buffers at startup. |
+| 🟢 [Done] | 76. Instruments per live route | Assign a piano and sampler to distinct group/channel addresses with independent Note Off and Program Change. Preserve the single-instrument CLI and MIDI 1.0 input. [Examples](instruments.md#live-midi-routes) |
+| 🟢 [Done] | 77. MPE per-note expression | Apply pitch bend, CC74 and channel pressure from each MIDI 1.0 lower-zone member channel to its sounding note. [Setup](instruments.md#mpe-lower-zone) |
+| 🟢 [Done] | 78. Controller-driven MPE configuration | Accept MIDI 1.0 RPN 6 for lower-zone size and RPN 0 for pitch-bend sensitivity. Handle reconfiguration during playback and protect existing live route assignments. |
+| 🟠 [Next] | 79. MPE upper zone | Use channel 16 as the manager and protect lower-zone members and existing routes. |
+| ⭕️ [Pending] | Sampler hardware measurements | Measure capture overruns, playback xruns and eight-voice CPU load on Pi 5 at 384 kHz/S32. |
+| ⭕️ [Pending] | MIDI loop hardware validation | Measure xruns, dropped MIDI events, and sync accuracy on Pi 5 at 384 kHz. |
+| 🔴 [Later] | Expression and connectivity | Add separate PCM outputs, CV/Gate, network MIDI and OSC, sensors, FLAC and streaming, and granular synthesis in stages. |
+| ⭕️ [Pending] | Property Exchange device validation | Confirm chunked replies and playback impact with MIDI 1.0 and UMP devices. |
 | 🔴 [Later] | MIDI 2.0 | Extend MIDI 2.0 interoperability across devices. [MIDI Association UMP](https://midi.org/universal-midi-packet-ump-and-midi-2-0-protocol-specification) |
-| 🔴 [Later] | Controls and output options | Physical controls, compact display, I²S DAC, and effects. Support English, Japanese, and Simplified Chinese if a UI is added. |
+| 🔴 [Later] | Controls and output options | I²S DAC and additional effects. Support English, Japanese, and Simplified Chinese if a UI is added. |
 
 ### Remote monitoring
 
@@ -150,7 +232,7 @@
 
 ## 简体中文
 
-[系统设计](design.zh-CN.md) · [Docker 测试指南](docker-testing.md)
+[系统设计](design.zh-CN.md) · [架构评审与开发方向](architecture-review.md#简体中文) · [Docker 测试指南](docker-testing.md)
 
 | 进度 | 实现顺序 | 验收条件 |
 | --- | --- | --- |
@@ -202,15 +284,56 @@
 | ⭕️ [Pending] | 铜管实机验证 | 在 Pi 5 上以 384 kHz 测量 CPU 负载、xrun 和起音延迟，并与实录对比。 |
 | 🟢 [Done] | 44. 打击乐共鸣与奏法 | 为定音鼓、小军鼓、大鼓及镲片加入随击打位置和力度变化的共鸣、滚奏与制音。 [使用说明](instruments.md) |
 | ⭕️ [Pending] | 打击乐实机验证 | 在 Pi 5 上以 384 kHz 测量滚奏时的 CPU 负载、xrun 和起音延迟，并与实录对比。 |
-| 🟠 [Next] | 乐器校准与奏法 | 参考实录校准独奏弦乐的共鸣与奏法，并校准木管指法与音色、校准铜管音色并参考实录校准打击乐共鸣与衰减。 |
+| 🔴 [Later] | 乐器校准与奏法 | 参考实录校准独奏弦乐的共鸣与奏法，并校准木管指法与音色、校准铜管音色并参考实录校准打击乐共鸣与衰减。 |
 | ⭕️ [Pending] | 在 Pi 5 上验证管弦乐音源 | 在 48 与 384 kHz 测量音准、音色、复音数、xrun 和 MIDI 延迟。 |
 | 🟢 [Done] | 45. 采样器播放、录音与编辑 | 加入 WAV 预载、键位与力度映射、循环、八复音、ALSA 录音与剪切编辑。 [使用说明](sampler.md) |
 | ⭕️ [Pending] | 采样器实机验证 | 在 Pi 5 上以 384 kHz 验证复音、循环、CPU 负载、xrun 和录音输入输出。 |
-| 🔴 [Later] | 鼓机库 | 实现 Rust 库，支持节奏型、步进、速度与摇摆，并沿用现有 MIDI 路由按采样位置触发。 |
+| 🟢 [Done] | 46. 鼓机库 | 加入节奏型、速度和摇摆，通过现有 MIDI 路由在 PCM 帧位置触发采样。 [使用说明](rhythm.md) |
+| ⭕️ [Pending] | 鼓机实机验证 | 在 Pi 5 上以 384 kHz 测量内外时钟的触发时序、CPU 负载和 xrun。 |
+| 🟢 [Done] | 47. 鼓机外部同步 | 通过 ALSA MIDI 和 UMP 接收 MIDI Clock、Start、Continue、Stop 与 Song Position Pointer。 [使用说明](rhythm.md) |
 | ⭕️ [Pending] | 在 Pi 5 上验证连接图 | 在叠录和并行效果下测量 48 与 384 kHz 的 CPU 负荷、xrun 和 MIDI 延迟。 |
 | ⭕️ [Pending] | 实机与性能 | 以 48 kHz 为基准，在支持 384 kHz 的 USB DAC 上通过 `hw:` 确认实际采样率和格式。两个采样率下均以 8 音、连续 CC 和监控运行 30 分钟，目标为零次 xrun、起音延迟 p95 ≤ 20 ms。384 kHz 从 1024 帧开始，必要时用 2048 帧复测。验证 USB 重连及 SSH 访问限制，并记录 CPU 负载和温度。 |
+| 🟢 [Done] | 48. MIDI-CI Discovery | 通过 `--list-devices` 显示设备声明的能力类别与响应来源。 [使用说明](midi-ci.md) |
+| ⭕️ [Pending] | MIDI-CI 实机验证 | 验证 MIDI 1.0／UMP 设备响应以及发现过程对 MIDI 与 PCM 播放的影响。 |
+| 🟢 [Done] | 49. MIDI-CI Profile Inquiry | 在 `--list-devices` 中按作用范围显示已启用与已禁用的配置文件。 [使用说明](midi-ci.md) |
+| ⭕️ [Pending] | MIDI-CI Profile Inquiry 实机验证 | 验证 MIDI 1.0／UMP 设备报告的状态及查询对播放的影响。 |
+| 🟢 [Done] | 50. MIDI-CI Property Exchange 第一阶段 | 在 `--list-devices` 中只读获取并显示交换能力和 DeviceInfo。 [使用说明](midi-ci.md) |
+| 🟢 [Done] | 51. MIDI-CI Property Exchange 第二阶段 | 获取 ResourceList 和设备声明可读的 ChannelList，在 `--list-devices` 中分别显示结果。 [使用说明](midi-ci.md) |
+| 🟢 [Done] | 52. MIDI-CI Property Exchange 第三阶段 | 读取设备公开的 ProgramList 并显示音色名及音色库／程序编号。 [使用说明](midi-ci.md#programlist) |
+| 🟢 [Done] | 53. 采样器键位映射 | 加入根音、键位范围、逐区域起音与释放及 MIDI 弯音。 [Sampler](sampler.md) |
+| 🟢 [Done] | 54. 采样器 ADSR | 加入逐区域衰减与持续电平，并从当前电平开始释放。 [使用说明](sampler.md) |
+| 🟢 [Done] | 55. 采样器带限插值 | 加入用于降采样的可选窗函数 sinc 插值。 [使用说明](sampler.md) |
+| 🟢 [Done] | 56. GPIO 实体面板 | 加入编码器、按钮和 OLED，分别处理输入、屏幕刷新与音频。 [接线与操作](panel.md) |
+| ⭕️ [Pending] | 面板实机验证 | 在 Pi 5 上验证 GPIO、OLED、编码器漏计与 384 kHz xrun。 |
+| 🟢 [Done] | 57. 歌曲模式 | 在内部时钟和 MIDI Clock 下按顺序与重复次数播放节奏型。 [使用说明](rhythm.md) |
+| 🟢 [Done] | 58. 独立编排轨道 | 使用共享歌曲时钟编排独立音源和节奏型。 [使用说明](groovebox.md) |
+| 🟢 [Done] | 59. 逐轨 MIDI 循环录制 | 将实时音符量化到步进，按共享歌曲与 MIDI 时钟叠录及播放。 [使用说明](groovebox.md) |
+| 🟢 [Done] | 60. MIDI 循环保存与恢复 | 后台保存各轨录音到歌曲 JSON，并在启动时恢复。 [使用说明](groovebox.md) |
+| 🟢 [Done] | 61. 按轨道和节奏型清除 MIDI 循环 | 清除指定录音，并通过 CC89 保存到歌曲 JSON。 [使用说明](groovebox.md) |
+| 🟢 [Done] | 62. 跨轨道和节奏型复制 MIDI 循环 | 将录音复制到空目标，并通过 CC89 保存到歌曲 JSON。 [使用说明](groovebox.md) |
+| 🟢 [Done] | 63. 跨轨道和节奏型移动 MIDI 循环 | 写入空白目标后清除源录音，再通过 CC89 保存。 [使用说明](groovebox.md) |
+| 🟢 [Done] | 64. MIDI 循环编辑的撤销和重做 | 撤销或重做清除、复制与移动，再通过 CC89 保存结果。 [使用说明](groovebox.md) |
+| 🟢 [Done] | 65. 轨道静音与独奏 | 对轨道输出进行淡入淡出，保持播放位置并在监控中显示状态。 [使用说明](groovebox.md) |
+| 🟢 [Done] | 66. 保存和恢复轨道混音状态 | 通过 CC89 保存静音与独奏状态，并在播放前恢复。 [使用说明](groovebox.md) |
+| 🟢 [Done] | 67. 轨道增益与声像 | 通过 CC52 和 CC53 调整效果处理后的轨道混音，并用 CC89 保存。 [使用说明](groovebox.md) |
+| 🟢 [Done] | 68. 混音场景 | 保存最多八组全轨混音，可立即或在下一节奏型起点调用。支持内部和外部时钟，在监控中显示已用及预约槽位。 [使用说明](groovebox.md) |
+| 🟢 [Done] | 69. 段落混音场景 | 进入段落或跳转后调用已分配的场景，在段内重复播放时保留手动调整。 [使用说明](groovebox.md) |
+| 🟢 [Done] | 70. 实时编辑段落场景分配 | 用 CC58 和 CC59 分配或解除场景，通过 CC89 保存到歌曲。 [使用说明](groovebox.md) |
+| 🟢 [Done] | 71. 播放位置监控 | 在现有快照中显示段落、遍数、步及分配的场景，并区分定位待播与已播放的位置。 [使用说明](groovebox.md) |
+| 🟢 [Done] | 72. 在节奏型边界跳转段落 | 通过 CC60 预约目标、CC61 取消，跟随内部或外部 MIDI 时钟切换，并在监控中显示预约段落。 [使用说明](groovebox.md) |
+| 🟢 [Done] | 73. 384 kHz / 32 位采样器 | 实现 PCM32 录制与编辑、双精度八声部播放和 S32 输出。 [使用说明](sampler.md) |
+| 🟢 [Done] | 74. MIDI 丢失与渲染耗时 | 通过现有监控和比较 CSV 查看未能入队的事件、恢复时丢弃的事件、ALSA 输入溢出次数、统计周期内最大渲染耗时与实际 PCM 周期。可选择基础合成器或指定采样库的采样器。 |
+| 🟢 [Done] | 75. 共享采样库与内存估算 | 实时输入和两个轨道引用同一采样库时仅加载一次。各自保持独立播放状态，启动时分别报告采样数据与各路由缓冲区的预计容量。 |
+| 🟢 [Done] | 76. 按实时路由分配音源 | 给不同的组和通道地址分配钢琴及采样器，独立处理 Note Off 和 Program Change。保留单音源命令行与 MIDI 1.0 输入。 [用法](instruments.md#live-midi-routes) |
+| 🟢 [Done] | 77. MPE 逐音表现 | 在 MIDI 1.0 下部区域内，将各成员通道的弯音、CC74 和通道压力应用到对应的发音。 [演奏设置](instruments.md#mpe-lower-zone) |
+| 🟢 [Done] | 78. 通过控制器配置 MPE | 通过 MIDI 1.0 RPN 6 设置下部区域成员数，通过 RPN 0 设置弯音范围。支持演奏期间重新配置并避免与实时路由冲突。 |
+| 🟠 [Next] | 79. MPE 上部区域 | 使用通道 16 管理上部区域，并避免与下部区域或现有路由冲突。 |
+| ⭕️ [Pending] | 采样器实机测量 | 在 Pi 5 和支持 384 kHz 的设备上测量 S32 录音及八声部播放的负载与 xrun。 |
+| ⭕️ [Pending] | MIDI 循环实机验证 | 在 Pi 5 上以 384 kHz 测量 xrun、MIDI 丢失和同步精度。 |
+| 🔴 [Later] | 表现力与连接扩展 | 分阶段加入独立 PCM、CV/Gate、网络 MIDI 与 OSC、传感器、FLAC 与流式采样，以及粒子合成。 |
+| ⭕️ [Pending] | Property Exchange 实机验证 | 验证 MIDI 1.0／UMP 设备的分块响应及查询对播放的影响。 |
 | 🔴 [Later] | MIDI 2.0 | 扩展 MIDI 2.0 设备间的互操作性。 [MIDI Association UMP](https://midi.org/universal-midi-packet-ump-and-midi-2-0-protocol-specification) |
-| 🔴 [Later] | 操作与输出扩展 | 实体旋钮、小型显示屏、I²S DAC 和效果器。若添加界面，支持英语、日语与简体中文。 |
+| 🔴 [Later] | 操作与输出扩展 | I²S DAC 和更多效果器。若添加界面，支持英语、日语与简体中文。 |
 
 ### 远程监控
 

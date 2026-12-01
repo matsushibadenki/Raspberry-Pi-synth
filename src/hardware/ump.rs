@@ -44,7 +44,9 @@ impl Input {
     pub fn receive(&mut self, mut on_message: impl FnMut(Instant, Message)) -> io::Result<()> {
         let route = self.route;
         self.receive_routed(|at, address, message| {
-            if address == route {
+            if address == route
+                || (address.group() == route.group() && matches!(message, Message::Transport(_)))
+            {
                 on_message(at, message);
             }
         })

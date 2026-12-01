@@ -1,6 +1,6 @@
 //! Fixed-storage UMP framing and channel voice decoding.
 
-use crate::midi::Message;
+use crate::midi::{Message, Transport};
 
 /// Word counts for every four-bit UMP message type, including reserved types.
 const PACKET_WORDS: [usize; 16] = [1, 1, 1, 2, 2, 4, 1, 1, 2, 2, 2, 3, 3, 4, 4, 4];
@@ -58,10 +58,13 @@ impl Decoder {
 
     pub fn push(&mut self, word: u32) -> Option<Message> {
         let (address, message) = self.push_routed(word)?;
-        (address.group == self.group && address.channel == self.channel).then_some(message)
+        (address.group == self.group
+            && (address.channel == self.channel || matches!(message, Message::Transport(_))))
+        .then_some(message)
     }
 
-    /// Returns a complete message with its original route, without filtering.
+    /// Returns a complete routed message. System transport uses channel zero
+    /// as a placeholder and applies to the entire UMP group.
     pub fn push_routed(&mut self, word: u32) -> Option<(RouteAddress, Message)> {
         if self.received == 0 {
             self.expected = PACKET_WORDS[(word >> 28) as usize];
@@ -77,6 +80,16 @@ impl Decoder {
 
     fn decode(&self) -> Option<(RouteAddress, Message)> {
         let [header, data1, first, second] = self.packet[0].to_be_bytes();
+        if header >> 4 == 0x1 {
+            let transport = Transport::decode(data1, first, second)?;
+            return Some((
+                RouteAddress {
+                    group: header & 0x0f,
+                    channel: 0,
+                },
+                Message::Transport(transport),
+            ));
+        }
         let status = data1 >> 4;
         let message = match header >> 4 {
             0x2 => decode_midi1(status, first, second),
@@ -109,6 +122,7 @@ fn decode_midi1(status: u8, first: u8, second: u8) -> Option<Message> {
             value: second,
         }),
         0xc => Some(Message::ProgramChange(first)),
+        0xd => Some(Message::ChannelPressure(first)),
         0xe => Some(Message::PitchBend(
             ((i16::from(second) << 7) | i16::from(first)) - 8192,
         )),

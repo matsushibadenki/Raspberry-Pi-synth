@@ -18,18 +18,22 @@ use crate::midi::{ControlValue, Message, centered};
 use crate::sampler::{Bank, Sampler};
 use std::sync::Arc;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum InstrumentKind {
     #[default]
     Basic,
     Piano,
     Spectral,
     Strings,
-    SoloString(StringModel),
     Analog,
-    Wind(WindModel),
-    Percussion(PercussionModel),
     Sampler,
+    #[serde(untagged)]
+    SoloString(StringModel),
+    #[serde(untagged)]
+    Wind(WindModel),
+    #[serde(untagged)]
+    Percussion(PercussionModel),
 }
 
 impl InstrumentKind {
@@ -123,7 +127,7 @@ impl StereoInstrument {
 
     pub fn new_sampler(bank: Arc<Bank>, rate: u32) -> Option<Self> {
         Some(Self::with_engine(EngineState::Sampler(Box::new(
-            Sampler::new(bank, rate)?,
+            Sampler::with_bend_limit(bank, rate, 2.0_f64.powf(1.0 / 6.0))?,
         ))))
     }
 
@@ -133,6 +137,21 @@ impl StereoInstrument {
             held: [0; 128],
             pizzicato: false,
             soft_pedal: false,
+        }
+    }
+
+    /// Access the sampler’s native stereo rendering path.
+    pub fn sampler_mut(&mut self) -> Option<&mut Sampler> {
+        match &mut self.engine {
+            EngineState::Sampler(sampler) => Some(sampler),
+            _ => None,
+        }
+    }
+
+    /// Triggers a sampler hit without changing the held MIDI-note state.
+    pub fn trigger_sample(&mut self, note: u8, velocity: f64) {
+        if let EngineState::Sampler(engine) = &mut self.engine {
+            engine.trigger(note, velocity);
         }
     }
 
@@ -279,7 +298,8 @@ impl StereoInstrument {
             EngineState::Spectral(engine) => engine.set_pitch_ratio(ratio),
             EngineState::Strings(engine) => engine.set_pitch_ratio(ratio),
             EngineState::Wind(engine) => engine.set_pitch_ratio(ratio),
-            EngineState::Percussion(_) | EngineState::Sampler(_) => {}
+            EngineState::Sampler(engine) => engine.set_pitch_ratio(ratio),
+            EngineState::Percussion(_) => {}
         }
     }
 

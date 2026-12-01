@@ -28,6 +28,10 @@ pub(super) struct Looper {
 }
 
 impl Looper {
+    pub(super) fn buffer_bytes(&self) -> usize {
+        self.frames.capacity() * size_of::<StereoFrame>()
+    }
+
     pub(super) fn new(
         rate: u32,
         mix: f32,
