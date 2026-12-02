@@ -27,6 +27,7 @@ struct MidiClock {
     pulse: u64,
     step_index: u64,
     next_step: u64,
+    last_onset: Option<u64>,
     pulses_per_step: u64,
 }
 
@@ -43,6 +44,7 @@ impl MidiClock {
 
     fn seek(&mut self, pulse: u64, swing: f64) {
         let step = pulse / self.pulses_per_step;
+        self.last_onset = None;
         self.pulse = pulse;
         self.step_index = step + u64::from(self.onset(step, swing) < pulse);
         self.next_step = self.onset(self.step_index, swing);
@@ -276,6 +278,8 @@ pub struct Sequencer {
     long: bool,
     running: bool,
     midi: Option<MidiClock>,
+    last_clock_frame: Option<u64>,
+    pulse_frames: f64,
 }
 
 impl Sequencer {
@@ -288,6 +292,7 @@ impl Sequencer {
             pulse: 0,
             step_index: 0,
             next_step: 0,
+            last_onset: None,
             pulses_per_step: u64::from(PULSES_PER_BEAT / sequence.steps_per_beat),
         });
         let selected = if sequence.song.is_some() {
@@ -335,6 +340,8 @@ impl Sequencer {
             long: true,
             running: false,
             midi,
+            last_clock_frame: None,
+            pulse_frames: 0.0,
         };
         clock.update_interval();
         Some(clock)
@@ -489,10 +496,50 @@ impl Sequencer {
 
     /// Stops an external transport after input loss while preserving its position.
     pub fn midi_disconnected(&mut self) {
+        self.last_clock_frame = None;
         self.cancel_section_jump();
         if self.uses_midi_clock() {
             self.running = false;
         }
+    }
+
+    /// Returns the precise release frame for a silent external transport.
+    pub fn missing_clock_deadline(&self, now: u64) -> Option<u64> {
+        let last = self.last_clock_frame?;
+        let grace = ((self.pulse_frames * 12.0).ceil() as u64).max(self.rate as u64 / 4);
+        let deadline = last.saturating_add(grace);
+        (self.running && now >= deadline).then_some(deadline)
+    }
+
+    /// Frame-aware transport for live MIDI. Frame numbers are monotonic per clock.
+    pub fn transport_at(&mut self, message: Transport, now: u64) -> Option<&[Hit]> {
+        if !self.uses_midi_clock() {
+            return None;
+        }
+        if self.missing_clock_deadline(now).is_some() {
+            self.midi_disconnected();
+        }
+        match message {
+            Transport::Clock if self.running => {
+                if let Some(last) = self.last_clock_frame.replace(now) {
+                    let delta = now.saturating_sub(last) as f64;
+                    if delta > 0.0 && delta < self.nominal_pulse_frames() * 16.0 {
+                        self.pulse_frames += (delta - self.pulse_frames) * 0.5;
+                    }
+                }
+            }
+            Transport::Start | Transport::Continue | Transport::SongPosition(_) => {
+                self.last_clock_frame = Some(now);
+                self.pulse_frames = self.nominal_pulse_frames();
+            }
+            Transport::Stop => self.last_clock_frame = None,
+            _ => {}
+        }
+        self.transport(message)
+    }
+
+    pub fn observed_pulse_frames(&self) -> u64 {
+        self.pulse_frames.round().max(1.0) as u64
     }
 
     /// Applies transport in wire order. The first clock after Start triggers
@@ -519,6 +566,7 @@ impl Sequencer {
                 let pulse = midi.pulse;
                 midi.pulse += 1;
                 if pulse == midi.next_step {
+                    midi.last_onset = Some(pulse);
                     midi.step_index += 1;
                     midi.next_step = midi.onset(midi.step_index, self.swing);
                     return Some(self.advance_step().unwrap_or(&[]));
@@ -546,6 +594,25 @@ impl Sequencer {
         self.until_step = self.until_step - offset as f64 + self.interval * (1.0 + swing);
         self.long = !self.long;
         Some((offset, self.advance_step().unwrap_or(&[])))
+    }
+
+    /// Length in frames of the just-emitted internal step, including swing and rounding.
+    pub fn internal_step_frames(&self) -> usize {
+        self.until_step.round().max(1.0) as usize
+    }
+
+    pub fn nominal_pulse_frames(&self) -> f64 {
+        self.rate * 60.0 / (self.bpm * f64::from(PULSES_PER_BEAT))
+    }
+
+    /// Index of the most recently received MIDI pulse and pulse count in its swung step.
+    pub fn midi_step_pulse(&self) -> Option<(u16, u16)> {
+        let midi = self.midi.as_ref()?;
+        let onset = midi.last_onset?;
+        Some((
+            (midi.pulse - 1 - onset) as u16,
+            (midi.next_step - onset) as u16,
+        ))
     }
 
     /// The pattern and step emitted by the last clock advance.

@@ -27,6 +27,69 @@ impl Transport {
     }
 }
 
+/// MIDI 1.0 MPE zones. Channels are zero-based at the protocol boundary.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MpeZone {
+    Lower,
+    Upper,
+}
+
+impl MpeZone {
+    pub fn manager_channel(self) -> u8 {
+        match self {
+            Self::Lower => 0,
+            Self::Upper => 15,
+        }
+    }
+
+    /// Members are numbered 1–15 outwards from their own manager.
+    pub fn member_number(self, channel: u8) -> u8 {
+        self.manager_channel().abs_diff(channel)
+    }
+
+    pub fn member_channel(self, number: u8) -> u8 {
+        self.manager_channel().abs_diff(number)
+    }
+
+    pub fn other(self) -> Self {
+        match self {
+            Self::Lower => Self::Upper,
+            Self::Upper => Self::Lower,
+        }
+    }
+}
+
+/// A member's MIDI 1.0 performance controls at a musical position.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct MemberExpression {
+    pub bend: i16,
+    pub bend_range: u8,
+    pub timbre: u8,
+    pub pressure: u8,
+}
+
+impl Default for MemberExpression {
+    fn default() -> Self {
+        Self {
+            bend: 0,
+            bend_range: 48,
+            timbre: 64,
+            pressure: 0,
+        }
+    }
+}
+
+impl MemberExpression {
+    pub fn is_valid(self) -> bool {
+        (-8192..=8191).contains(&self.bend)
+            && self.bend_range <= 96
+            && self.timbre <= 127
+            && self.pressure <= 127
+    }
+}
+
 /// Channel voice messages used for MIDI 1.0 MPE member expression.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MemberEvent {
@@ -96,11 +159,17 @@ pub enum Message {
     PitchBend(i16),
     ChannelPressure(u8),
     MpeMember {
+        /// Physical MIDI channel, zero-based, in the receiving synth’s zone.
         channel: u8,
         event: MemberEvent,
     },
     /// Unsigned MIDI 2.0 wheel position with 0x80000000 at center.
     Midi2PitchBend(u32),
+    PolyPressure {
+        note: u8,
+        value: ControlValue,
+    },
+    Midi2ChannelPressure(u32),
     /// Clears held input state and fades voices after input loss.
     InputReset,
     Transport(Transport),
@@ -227,6 +296,10 @@ impl PolySynth {
             }
             Message::PitchBend(position) => self.pitch_bend(position),
             Message::Midi2PitchBend(position) => self.pitch_bend_32(position),
+            Message::PolyPressure { note, value } => self.pressure(Some(note), value.unit()),
+            Message::Midi2ChannelPressure(value) => {
+                self.pressure(None, ControlValue::Midi2(value).unit())
+            }
             Message::InputReset => self.release(),
             Message::MpeMember { channel, event } => self.apply_member(channel, event),
             Message::ChannelPressure(_) | Message::Transport(_) => {}
@@ -238,6 +311,7 @@ impl PolySynth {
             64 => return self.set_sustain_pedal(value.is_on()),
             120 => return self.all_sound_off(),
             121 => {
+                self.pressure(None, 0.0);
                 self.set_sustain_pedal(false);
                 self.pitch_bend(0);
                 self.reset_member_controllers();

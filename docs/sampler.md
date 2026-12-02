@@ -113,3 +113,43 @@ Set the bank's `interpolation` to `windowed_sinc` for 24-tap filtering on voices
 在采样库顶层将 `interpolation` 设为 `windowed_sinc`，对可能因移调或输出采样率而降采样的声部启用 24 抽头窗函数 sinc 插值。系数在启动时生成，每个声部按最大弯音选择固定截止频率。默认值为 `linear`。滤波会增加相应声部的 CPU 开销，弯音归中时也可能衰减高频。大幅移调时宜配合根音相近的采样。
 
 [JUCE Interpolators](https://docs.juce.com/master/classjuce_1_1Interpolators.html)
+
+## Round-robin and FLAC
+
+```json
+{"zones":[
+  {"note":38,"file":"snare-soft-1.flac","velocity_max":80,"round_robin":true},
+  {"note":38,"file":"snare-soft-2.flac","velocity_max":80,"round_robin":true},
+  {"note":38,"wav":"snare-hard.wav","velocity_min":81}
+]}
+```
+
+同じキー・同じ力度範囲に重なる候補をすべて `round_robin: true` にすると、宣言順に再生します。順番はルート・キー・力度層ごとに独立します。`file` と `wav` は同じパス欄です。FLACを使うPiには `flac` コマンドをインストールしてください。起動時に復号して共有し、WAVと同じフレーム数上限を適用します。
+
+Set `round_robin` on every take that shares a key and velocity range. Successive hits cycle in declaration order, independently per route, key and layer. Both `file` and `wav` accept sample paths. Install the `flac` executable on the Pi for FLAC banks. Decoding happens at startup and uses the same shared PCM cache and frame budget as WAV.
+
+为相同键位和力度范围的每个候选采样设置 `round_robin: true`，即可按声明顺序轮替。各路由、键位和力度层独立计数。`file` 与 `wav` 均可指定采样路径。使用 FLAC 时请在 Pi 上安装 `flac` 命令。启动时解码并共享 PCM，帧数上限与 WAV 相同。
+
+## Streaming WAV / WAVストリーミング / WAV 流式播放
+
+```json
+{"zones":[{"note":60,"key_min":55,"key_max":67,"file":"long-take.wav","stream":true}]}
+```
+
+**日本語**　長いサンプルにはゾーン単位で `stream` を指定できます。モノ／ステレオの整数PCM WAV（8・16・24・32 bit、最大384 kHz）を順方向に線形補間して再生します。先頭8192フレームと補間用の次の1フレームを起動時に共有し、ルート別のワーカーが各ボイスの続きを4096フレーム単位で先読みします。ライブ中に読み込みが間に合わない区間では、そのボイスを無音にして曲の時間を進めます。モニターのルート別 `stream_missing_voice_frames` はその累計です。オフライン書き出しはページを待ち、読み込みエラー時は出力ファイルを公開しません。ループ、窓付きsinc、グラニュラーには事前読み込みを使います。
+
+**English**　Set `stream` per zone for forward linear playback of long mono or stereo integer PCM WAVs (8/16/24/32-bit, up to 384 kHz). Routes share the first 8192 source frames plus one interpolation frame. A disk worker per streaming route reads ahead in 4096-frame pages per voice. A late page silences the affected voice for the missing interval while playback advances. The route monitor counts these frames in `stream_missing_voice_frames`. Offline export waits for data and discards the output on read failure. Use preloaded zones for loops, windowed sinc and granular playback.
+
+**简体中文**　在区域中设置 `stream`，可用线性插值向前播放较长的单声道或立体声整数 PCM WAV（8/16/24/32 位，最高 384 kHz）。各路由共享起始 8192 帧及下一插值帧。每条流式路由有独立线程，为每个声部按 4096 帧预读。若数据未及时到达，仅对应声部在缺失时段静音，播放时间继续推进。每条路由的 `stream_missing_voice_frames` 累计这些声部帧。离线导出会等待数据，读取失败时放弃输出文件。循环、窗函数 sinc 和粒子合成使用预加载区域。
+
+## Granular playback / グラニュラー再生 / 粒子播放
+
+```json
+{"granular":{"length_ms":60,"speed":0.5},"zones":[{"note":60,"key_min":48,"key_max":72,"file":"texture.wav"}]}
+```
+
+**日本語**　バンクの `granular` は2つの読み出し位置を重ね、鍵盤やベンドで決まる音高と素材を進む速さを独立させます。`length_ms` は5〜250 ms、`speed` は0.125〜4倍です。この例では基準音を保ちながら素材を半速で進みます。
+
+**English**　The bank's `granular` setting overlaps two grains per voice. Keys and bend determine pitch. `speed` (0.125–4) sets the independent scan speed and `length_ms` (5–250) sets grain duration. Here the source advances at half speed at its root pitch.
+
+**简体中文**　库级 `granular` 设置使每个声部叠加两个粒子。键位与弯音决定音高，`speed`（0.125–4 倍）控制独立的扫描速度，`length_ms`（5–250 ms）设置粒子长度。示例以原音高半速扫描素材。

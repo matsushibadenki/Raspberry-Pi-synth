@@ -140,6 +140,13 @@ impl StereoInstrument {
         }
     }
 
+    pub fn stream_missing_voice_frames(&self) -> Option<u64> {
+        match &self.engine {
+            EngineState::Sampler(sampler) => sampler.stream_missing_voice_frames(),
+            _ => None,
+        }
+    }
+
     /// Access the sampler’s native stereo rendering path.
     pub fn sampler_mut(&mut self) -> Option<&mut Sampler> {
         match &mut self.engine {

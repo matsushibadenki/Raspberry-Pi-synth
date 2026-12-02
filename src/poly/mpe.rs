@@ -1,6 +1,6 @@
-//! MIDI 1.0 lower-zone controls for the shared polyphonic voice pool.
+//! MIDI 1.0 zone controls for the shared polyphonic voice pool.
 use super::{Envelope, NoteOrder, PolySynth, Ramp};
-use crate::midi::{ControlValue, MemberEvent, centered};
+use crate::midi::{ControlValue, MemberEvent, MemberExpression, MpeZone, centered};
 
 #[derive(Clone, Copy)]
 pub(super) struct Rpn {
@@ -47,6 +47,9 @@ impl Default for Controls {
 pub(super) struct Member {
     controls: Controls,
     wheel: i16,
+    timbre: u8,
+    pressure: u8,
+    pub(super) playback_range: Option<u8>,
     rpn: Rpn,
     pub(super) notes: [NoteOrder; 128],
 }
@@ -56,6 +59,9 @@ impl Default for Member {
         Self {
             controls: Controls::default(),
             wheel: 0,
+            timbre: 64,
+            pressure: 0,
+            playback_range: None,
             rpn: Rpn::default(),
             notes: [NoteOrder::default(); 128],
         }
@@ -67,6 +73,9 @@ impl Member {
         self.notes.fill(NoteOrder::default());
         self.controls = Controls::default();
         self.wheel = 0;
+        self.timbre = 64;
+        self.pressure = 0;
+        self.playback_range = None;
         self.rpn = Rpn::default();
     }
 }
@@ -121,11 +130,17 @@ impl PolySynth {
 
     /// Preallocate up to the first occupied channel before playback starts.
     pub fn prepare_mpe_lower(&mut self, initial: u8, capacity: u8) -> bool {
+        self.prepare_mpe_zone(MpeZone::Lower, initial, capacity)
+    }
+
+    pub fn prepare_mpe_zone(&mut self, zone: MpeZone, initial: u8, capacity: u8) -> bool {
         if capacity > 15 || initial > capacity {
             return false;
         }
         self.reset_voices();
         self.members = (0..capacity).map(|_| Member::default()).collect();
+        self.mpe_zone = zone;
+        self.mpe_limit = capacity;
         self.active_members = initial;
         self.manager_range = 2;
         self.member_range = 48;
@@ -133,7 +148,28 @@ impl PolySynth {
         true
     }
 
+    pub fn mpe_zone(&self) -> Option<MpeZone> {
+        (!self.members.is_empty()).then_some(self.mpe_zone)
+    }
+
     pub fn mpe_lower_members(&self) -> u8 {
+        if self.mpe_zone == MpeZone::Lower {
+            self.active_members
+        } else {
+            0
+        }
+    }
+
+    /// Reserve the other manager and its active members in a shared MIDI group.
+    pub fn set_mpe_peer_members(&mut self, members: u8) {
+        self.mpe_limit = self.mpe_capacity().min(14u8.saturating_sub(members));
+    }
+
+    pub fn mpe_limit(&self) -> u8 {
+        self.mpe_limit
+    }
+
+    pub fn mpe_members(&self) -> u8 {
         self.active_members
     }
     pub fn mpe_capacity(&self) -> u8 {
@@ -160,7 +196,7 @@ impl PolySynth {
     }
 
     fn resize_zone(&mut self, count: u8) {
-        if count > self.mpe_capacity() {
+        if count > self.mpe_limit {
             self.rejected_zones = self.rejected_zones.saturating_add(1);
             return;
         }
@@ -201,6 +237,7 @@ impl PolySynth {
         self.set_bend_ratio(self.manager_wheel);
         if member_changed {
             for member in &mut self.members[..usize::from(self.active_members)] {
+                member.playback_range = None;
                 member.controls.bend = bend_ratio(member.wheel, members);
             }
             for voice in self
@@ -222,19 +259,69 @@ impl PolySynth {
 
     pub(crate) fn reset_member_controllers(&mut self) {
         self.manager_rpn = Rpn::default();
-        for channel in 1..=self.active_members {
-            self.apply_member(channel, MemberEvent::ResetControllers);
+        for number in 1..=self.active_members {
+            self.apply_member(
+                self.mpe_zone.member_channel(number),
+                MemberEvent::ResetControllers,
+            );
+        }
+    }
+
+    /// Zone-relative member number, from one at either edge of the keyboard.
+    pub fn member_expression(&self, number: u8) -> Option<MemberExpression> {
+        if !(1..=self.active_members).contains(&number) {
+            return None;
+        }
+        let state = &self.members[usize::from(number - 1)];
+        Some(MemberExpression {
+            bend: state.wheel,
+            bend_range: state.playback_range.unwrap_or(self.member_range),
+            timbre: state.timbre,
+            pressure: state.pressure,
+        })
+    }
+
+    /// Applies one recorded control point to an independent playback voice.
+    pub fn set_member_expression(&mut self, number: u8, value: MemberExpression) {
+        let Some(old) = self.member_expression(number) else {
+            return;
+        };
+        if !value.is_valid() || old == value {
+            return;
+        }
+        let index = usize::from(number - 1);
+        let member = &mut self.members[index];
+        member.playback_range = Some(value.bend_range);
+        member.wheel = value.bend;
+        member.timbre = value.timbre;
+        member.pressure = value.pressure;
+        member.controls = Controls {
+            bend: bend_ratio(value.bend, value.bend_range),
+            brightness: (3.0 * ControlValue::Midi1(value.timbre).bipolar()).exp2(),
+            gain: 1.0 + ControlValue::Midi1(value.pressure).unit(),
+        };
+        self.update_member_voices(index);
+        if old.bend_range != value.bend_range {
+            self.update_saw_tables();
+        }
+    }
+
+    pub fn member_note_on_16(&mut self, number: u8, note: u8, velocity: u16) {
+        if (1..=self.active_members).contains(&number) && note < 128 {
+            self.start_voice(
+                note,
+                f64::from(velocity) / 65535.0,
+                Some(usize::from(number - 1)),
+            );
         }
     }
 
     pub(crate) fn apply_member(&mut self, channel: u8, event: MemberEvent) {
-        // The manager uses MIDI channel 1 (zero-based index 0).
-        let Some(index) = channel.checked_sub(1).map(usize::from) else {
-            return;
-        };
-        if channel > self.active_members {
+        let number = self.mpe_zone.member_number(channel);
+        if channel > 15 || number == 0 || number > self.active_members {
             return;
         }
+        let index = usize::from(number - 1);
         let member = &mut self.members[index];
         match event {
             MemberEvent::NoteOn { note, velocity: 0 } | MemberEvent::NoteOff(note) => {
@@ -283,24 +370,34 @@ impl PolySynth {
             }
             MemberEvent::Bend(value) => {
                 member.wheel = value;
-                member.controls.bend = bend_ratio(value, self.member_range);
+                member.controls.bend =
+                    bend_ratio(value, member.playback_range.unwrap_or(self.member_range));
             }
             MemberEvent::Timbre(value) => {
+                member.timbre = value;
                 member.controls.brightness = (3.0 * ControlValue::Midi1(value).bipolar()).exp2();
             }
             MemberEvent::Pressure(value) => {
+                member.pressure = value;
                 member.controls.gain = 1.0 + ControlValue::Midi1(value).unit()
             }
             MemberEvent::ResetControllers => {
                 member.controls = Controls::default();
                 member.wheel = 0;
+                member.timbre = 64;
+                member.pressure = 0;
+                member.playback_range = None;
                 member.rpn = Rpn::default();
             }
         }
 
+        self.update_member_voices(index);
+    }
+
+    fn update_member_voices(&mut self, index: usize) {
         // Released and pedal-held voices keep the expression of the lifted key.
         // A reused member can therefore start a new note without bending its tail.
-        let controls = member.controls;
+        let controls = self.members[index].controls;
         for voice in self
             .voices
             .iter_mut()

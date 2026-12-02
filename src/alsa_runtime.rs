@@ -23,7 +23,7 @@ use raspberry_pi_synth::hardware::pcm::{
 };
 use raspberry_pi_synth::hardware::ump as ump_device;
 use raspberry_pi_synth::instruments::{InstrumentKind, StereoInstrument};
-use raspberry_pi_synth::midi::{ControlValue, MemberEvent, Message, Transport};
+use raspberry_pi_synth::midi::{ControlValue, MemberEvent, Message, MpeZone, Transport};
 use raspberry_pi_synth::preset::{self, OutputParameters, Patch, ProgramAddress};
 use raspberry_pi_synth::rhythm::{Hit, Sequence, Sequencer};
 use raspberry_pi_synth::sampler::{Bank, BankCache, Clip};
@@ -41,7 +41,16 @@ use crate::monitor::{
 const QUEUE_CAPACITY: usize = 256;
 const MULTI_ROUTE_QUEUE_CAPACITY: usize = 1024;
 const ROUTE_COUNT: usize = RouteAddress::COUNT;
-const MPE_MANAGER_ROUTE: u16 = u16::MAX - 2;
+const UPPER_MANAGER_ROUTE: u16 = u16::MAX - 3;
+const LOWER_MANAGER_ROUTE: u16 = u16::MAX - 2;
+
+fn manager_zone(route: u16) -> Option<MpeZone> {
+    match route {
+        LOWER_MANAGER_ROUTE => Some(MpeZone::Lower),
+        UPPER_MANAGER_ROUTE => Some(MpeZone::Upper),
+        _ => None,
+    }
+}
 const MPE_MEMBER_ROUTE: u16 = u16::MAX - 1;
 const UNMAPPED_ROUTE: u16 = u16::MAX;
 const RECONNECT_DELAY: Duration = Duration::from_secs(1);
@@ -54,7 +63,8 @@ struct TimedMessage {
 
 #[derive(Default)]
 struct MidiIngress {
-    active_members: AtomicU8,
+    managers: [Option<u16>; 2],
+    active_members: [AtomicU8; 2],
     pending_manager_data: AtomicUsize,
     overflow: AtomicBool,
     rejected: AtomicU64,
@@ -62,8 +72,18 @@ struct MidiIngress {
 }
 
 impl MidiIngress {
+    fn member_route(&self, channel: u8) -> Option<u16> {
+        for zone in [MpeZone::Lower, MpeZone::Upper] {
+            let count = self.active_members[zone as usize].load(Ordering::Acquire);
+            if (1..=count).contains(&zone.member_number(channel)) {
+                return self.managers[zone as usize];
+            }
+        }
+        None
+    }
+
     fn finish_event(&self, route: u16) {
-        if route == MPE_MANAGER_ROUTE {
+        if manager_zone(route).is_some() {
             self.pending_manager_data.fetch_sub(1, Ordering::Release);
         }
     }
@@ -103,14 +123,14 @@ impl MidiSender {
             if index == MPE_MEMBER_ROUTE {
                 // A queued Data Entry may enable this channel before its Note On.
                 if self.ingress.pending_manager_data.load(Ordering::Acquire) == 0
-                    && address.channel() > self.ingress.active_members.load(Ordering::Acquire)
+                    && self.ingress.member_route(address.channel()).is_none()
                 {
                     return;
                 }
                 if let Some(event) = MemberEvent::from_midi(message) {
                     self.send_routed(
                         at,
-                        0,
+                        MPE_MEMBER_ROUTE,
                         Message::MpeMember {
                             channel: address.channel(),
                             event,
@@ -118,10 +138,10 @@ impl MidiSender {
                     );
                 }
             } else if index != UNMAPPED_ROUTE && !matches!(message, Message::ChannelPressure(_)) {
-                let route = if index == MPE_MANAGER_ROUTE
+                let route = if let Some(zone) = manager_zone(index)
                     && !matches!(message, Message::ControlChange { number: 6, .. })
                 {
-                    0
+                    self.ingress.managers[zone as usize].expect("configured MPE manager")
                 } else {
                     index
                 };
@@ -142,7 +162,7 @@ impl MidiSender {
             self.ingress.rejected.fetch_add(1, Ordering::Relaxed);
             return;
         }
-        if route == MPE_MANAGER_ROUTE {
+        if manager_zone(route).is_some() {
             self.ingress
                 .pending_manager_data
                 .fetch_add(1, Ordering::Relaxed);
@@ -160,6 +180,9 @@ impl MidiSender {
 }
 
 struct Route {
+    rendered_frames: u64,
+    output_pair: usize,
+    separate_mix: Vec<StereoFrame64>,
     address: RouteAddress,
     kind: InstrumentKind,
     synth: PolySynth,
@@ -212,6 +235,9 @@ impl Route {
             .transpose()?;
         synth.set_parameters(patch.parameters);
         Ok(Self {
+            rendered_frames: 0,
+            output_pair: 0,
+            separate_mix: Vec::new(),
             address,
             kind: sound.instrument,
             synth,
@@ -399,10 +425,11 @@ impl Route {
         scratch: &mut [StereoFrame],
         mix: &mut [StereoFrame64],
     ) {
+        let now = self.rendered_frames + frame.saturating_sub(self.cursor) as u64;
         let Some(hits) = self
             .rhythm
             .as_mut()
-            .and_then(|clock| clock.transport(message))
+            .and_then(|clock| clock.transport_at(message, now))
         else {
             return;
         };
@@ -441,8 +468,19 @@ impl Route {
         if frame <= self.cursor {
             return;
         }
+        let mix = if self.output_pair == 0 {
+            mix
+        } else {
+            self.separate_mix.as_mut_slice()
+        };
         let range = self.cursor..frame;
         self.cursor = frame;
+        self.rendered_frames += range.len() as u64;
+        if let Some(clock) = &mut self.rhythm
+            && clock.missing_clock_deadline(self.rendered_frames).is_some()
+        {
+            clock.midi_disconnected();
+        }
         if let Some(instrument) = &mut self.instrument {
             let output = &mut scratch[range.clone()];
             let destination = &mut mix[range];
@@ -495,6 +533,9 @@ impl Route {
                 self.output.last_frame = [0.0; 2];
                 self.output.strip.advance_silence(range.len());
                 self.output.delay.advance_silence(range.len());
+                if let Some(compressor) = &mut self.output.compressor {
+                    compressor.advance_silence(range.len());
+                }
                 self.mix_gate.advance_silence(range.len());
                 return;
             }
@@ -520,6 +561,7 @@ impl Route {
 
 #[derive(Clone, Copy, Default)]
 struct SoundOptions<'a> {
+    compressor_db: Option<f64>,
     sampler_bank: Option<&'a Arc<Bank>>,
     rhythm: Option<&'a Arc<Sequence>>,
     instrument: InstrumentKind,
@@ -566,10 +608,14 @@ impl Renderer {
             QUEUE_CAPACITY
         };
         let (producer, consumer) = RingBuffer::new(queue_capacity);
-        let ingress = Arc::new(MidiIngress {
-            active_members: AtomicU8::new(routes[0].synth.mpe_lower_members()),
-            ..MidiIngress::default()
-        });
+        let mut ingress = MidiIngress::default();
+        for (index, route) in routes.iter().enumerate() {
+            if let Some(zone) = route.synth.mpe_zone() {
+                ingress.managers[zone as usize] = Some(index as u16);
+                ingress.active_members[zone as usize] = AtomicU8::new(route.synth.mpe_members());
+            }
+        }
+        let ingress = Arc::new(ingress);
         (
             Self {
                 queue: consumer,
@@ -960,14 +1006,17 @@ impl Renderer {
         }
         for route in &mut self.routes {
             route.cursor = 0;
+            if route.output_pair != 0 {
+                route.separate_mix[..mix.len()].fill([0.0; 2]);
+            }
         }
         if let Some(groovebox) = &mut self.groovebox {
-            groovebox.begin_block();
+            groovebox.begin_block(mix.len());
         }
         let frames = mix.len();
         // Input is drained once. Other routes do not split at this route's events.
         for _ in 0..QUEUE_CAPACITY {
-            let Some(event) = self.pending.take().or_else(|| self.queue.pop().ok()) else {
+            let Some(mut event) = self.pending.take().or_else(|| self.queue.pop().ok()) else {
                 break;
             };
             if self.accept_after.is_some_and(|cutoff| event.at < cutoff) {
@@ -983,58 +1032,86 @@ impl Renderer {
                 break;
             }
             let frame = frame as usize;
-            if event.route == MPE_MANAGER_ROUTE {
-                let route = &mut self.routes[0];
-                let old = route.synth.mpe_lower_members();
-                route.render_to(frame, mono, scratch, mix);
-                route.apply(event.message, &mut self.programs);
-                let active = route.synth.mpe_lower_members();
-                if old != active
+            if let Some(zone) = manager_zone(event.route) {
+                let index = self.ingress.managers[zone as usize].expect("configured MPE manager");
+                if index == 0
                     && let Some(song) = &mut self.groovebox
                 {
-                    song.advance(
-                        &mut self.routes[self.track_start..],
-                        frame,
-                        mono,
-                        scratch,
-                        mix,
-                    );
+                    song.advance(&mut self.routes, frame, mono, scratch, mix);
+                }
+                let route = &mut self.routes[usize::from(index)];
+                let old = route.synth.mpe_members();
+                route.render_to(frame, mono, scratch, mix);
+                route.apply(event.message, &mut self.programs);
+                let active = route.synth.mpe_members();
+                if old != active
+                    && let Some(peer) = self.ingress.managers[zone.other() as usize]
+                {
+                    self.routes[usize::from(peer)]
+                        .synth
+                        .set_mpe_peer_members(active);
+                }
+                if index == 0
+                    && old != active
+                    && let Some(song) = &mut self.groovebox
+                {
                     song.resize_mpe_recording(old, active);
                 }
-                self.ingress.active_members.store(active, Ordering::Release);
+                if index == 0
+                    && let Some(song) = &mut self.groovebox
+                {
+                    song.capture_expression(&self.routes[0].synth, None);
+                }
+                self.ingress.active_members[zone as usize].store(active, Ordering::Release);
                 self.ingress.finish_event(event.route);
                 continue;
             }
-            if let Message::MpeMember { channel, .. } = event.message
-                && channel > self.routes[0].synth.mpe_lower_members()
+            if event.route == MPE_MEMBER_ROUTE {
+                let Message::MpeMember { channel, .. } = event.message else {
+                    continue;
+                };
+                // Resolve at the event's frame, after preceding zone changes.
+                let Some(index) = self.ingress.member_route(channel) else {
+                    continue;
+                };
+                event.route = index;
+            }
+            if event.route == 0
+                && let Some(song) = &mut self.groovebox
+                && let Some(down) = match event.message {
+                    Message::ControlChange { number: 64, value } => Some(value >= 64),
+                    Message::Midi2ControlChange { number: 64, value } => {
+                        Some(ControlValue::Midi2(value).is_on())
+                    }
+                    Message::ControlChange { number: 121, .. }
+                    | Message::Midi2ControlChange { number: 121, .. }
+                    | Message::InputReset => Some(false),
+                    _ => None,
+                }
             {
-                continue;
+                song.advance(&mut self.routes, frame, mono, scratch, mix);
+                song.record_pedal(down);
+            }
+            if event.route == 0
+                && let Some(song) = &mut self.groovebox
+                && song.needs_control_boundary(event.message)
+            {
+                song.advance(&mut self.routes, frame, mono, scratch, mix);
+                song.release_recording_input(self.routes[0].synth.mpe_zone(), event.message);
             }
             if event.route == 0
                 && let Some(groovebox) = &mut self.groovebox
-                && let Some((note, velocity)) = groovebox.recording_input(event.message)
+                && let Some((note, key_event)) = groovebox.recording_input(event.message)
             {
-                groovebox.advance(
-                    &mut self.routes[self.track_start..],
-                    frame,
-                    mono,
-                    scratch,
-                    mix,
-                );
-                groovebox.record_from(event.message, note, velocity);
+                groovebox.advance(&mut self.routes, frame, mono, scratch, mix);
+                groovebox.record_from(&self.routes[0].synth, event.message, note, key_event);
             }
             if event.message == Message::InputReset {
                 if let Some(groovebox) = &mut self.groovebox {
-                    groovebox.advance(
-                        &mut self.routes[self.track_start..],
-                        frame,
-                        mono,
-                        scratch,
-                        mix,
-                    );
+                    groovebox.advance(&mut self.routes, frame, mono, scratch, mix);
                     groovebox.reset_input();
                     groovebox.transport(
-                        &mut self.routes[self.track_start..],
+                        &mut self.routes,
                         Transport::Stop,
                         frame,
                         mono,
@@ -1049,14 +1126,7 @@ impl Renderer {
             } else if let Message::Transport(message) = event.message {
                 if let Some(groovebox) = &mut self.groovebox {
                     if u16::from(groovebox.group()) == event.route {
-                        groovebox.transport(
-                            &mut self.routes[self.track_start..],
-                            message,
-                            frame,
-                            mono,
-                            scratch,
-                            mix,
-                        );
+                        groovebox.transport(&mut self.routes, message, frame, mono, scratch, mix);
                     }
                 }
                 for route in self
@@ -1070,8 +1140,8 @@ impl Renderer {
                 && let Some(groovebox) = &mut self.groovebox
                 && let Some((number, value)) = Groovebox::control(event.message)
             {
+                groovebox.advance(&mut self.routes, frame, mono, scratch, mix);
                 let tracks = &mut self.routes[self.track_start..];
-                groovebox.advance(tracks, frame, mono, scratch, mix);
                 if number == 76 && !value.is_on() {
                     for route in tracks.iter_mut() {
                         route.render_to(frame, mono, scratch, mix);
@@ -1105,16 +1175,25 @@ impl Renderer {
                     }
                     message => route.apply(message, &mut self.programs),
                 }
+                if event.route == 0
+                    && let Some(song) = &mut self.groovebox
+                    && song.needs_control_boundary(event.message)
+                {
+                    let channel = match event.message {
+                        // Member RPN 0 sets the bend range for the entire zone.
+                        Message::MpeMember {
+                            event: MemberEvent::RegisteredControl { .. },
+                            ..
+                        } => None,
+                        Message::MpeMember { channel, .. } => Some(channel),
+                        _ => None,
+                    };
+                    song.capture_expression(&route.synth, channel);
+                }
             }
         }
         if let Some(groovebox) = &mut self.groovebox {
-            groovebox.advance(
-                &mut self.routes[self.track_start..],
-                frames,
-                mono,
-                scratch,
-                mix,
-            );
+            groovebox.advance(&mut self.routes, frames, mono, scratch, mix);
         }
         for route in &mut self.routes {
             if let Some(loader) = &mut self.graph_loader {
@@ -1382,24 +1461,48 @@ fn publish_monitor(
                 };
                 active_voices += voices;
                 routes.push(RouteStatus {
+                    output_pair: route.output_pair + 1,
+                    stream_missing_voice_frames: route
+                        .instrument
+                        .as_ref()
+                        .and_then(StereoInstrument::stream_missing_voice_frames),
                     instrument: route.kind,
-                    mpe_lower_members: route.synth.mpe_lower_members(),
-                    mpe: (route.synth.mpe_capacity() > 0).then(|| {
-                        let (manager_bend_semitones, member_bend_semitones) =
-                            route.synth.mpe_bend_ranges();
-                        monitor::MpeStatus {
-                            capacity: route.synth.mpe_capacity(),
-                            manager_bend_semitones,
-                            member_bend_semitones,
-                            rejected_zone_changes: route.synth.mpe_rejected_zones(),
-                        }
-                    }),
+                    mpe_lower_members: if index < renderer.track_start {
+                        route.synth.mpe_lower_members()
+                    } else {
+                        0
+                    },
+                    mpe: route
+                        .synth
+                        .mpe_zone()
+                        .filter(|_| index < renderer.track_start)
+                        .map(|zone| {
+                            let (manager_bend_semitones, member_bend_semitones) =
+                                route.synth.mpe_bend_ranges();
+                            monitor::MpeStatus {
+                                zone,
+                                active_members: route.synth.mpe_members(),
+                                available_members: route.synth.mpe_limit(),
+                                capacity: route.synth.mpe_capacity(),
+                                manager_bend_semitones,
+                                member_bend_semitones,
+                                rejected_zone_changes: route.synth.mpe_rejected_zones(),
+                            }
+                        }),
                     group: route.address.group(),
                     channel: route.address.channel() + 1,
                     active_voices: voices,
                     bank_number: route.active_program.map(|address| address.bank),
                     program_number: route.active_program.map(|address| address.program),
                     effects: route.output.rack.as_ref().map(EffectRack::status),
+                    recording_capacity_rejections: index
+                        .checked_sub(renderer.track_start)
+                        .and_then(|index| {
+                            renderer
+                                .groovebox
+                                .as_ref()?
+                                .recording_capacity_rejections(index)
+                        }),
                     track_mix: index.checked_sub(renderer.track_start).and_then(|index| {
                         renderer
                             .groovebox
@@ -1430,6 +1533,7 @@ fn publish_monitor(
                 period_frames: pcm_config.map(|config| config.period),
                 mix_scenes: renderer.groovebox.as_ref().map(Groovebox::scene_status),
                 groovebox_playback: renderer.groovebox.as_ref().map(Groovebox::playback_status),
+                groovebox_save: renderer.groovebox.as_ref().map(Groovebox::save_status),
                 pcm_format: pcm_config.map(|config| config.encoding.name()),
             };
             (
@@ -1481,6 +1585,7 @@ struct GraphTransition {
 }
 
 struct OutputStage {
+    compressor: Option<effects::StereoCompressor>,
     strip: MixStrip,
     delay: StereoDelay,
     chorus: Option<DimensionChorus>,
@@ -1513,6 +1618,13 @@ impl OutputStage {
             .ok_or("delay time must be 1–2000 ms, feedback 0–0.95, and mix 0–1")?;
         Ok(Self {
             strip,
+            compressor: sound
+                .compressor_db
+                .map(|db| {
+                    effects::StereoCompressor::new(rate, db)
+                        .ok_or("compressor threshold must be -60 to 0 dB")
+                })
+                .transpose()?,
             delay,
             chorus: sound
                 .chorus_mix
@@ -1602,6 +1714,7 @@ impl OutputStage {
         mix: &mut [StereoFrame64],
     ) {
         if self.delay.is_bypassed()
+            && self.compressor.is_none()
             && self.chorus.is_none()
             && self.reverb.is_none()
             && self.rack.is_none()
@@ -1632,6 +1745,9 @@ impl OutputStage {
     }
 
     fn process_effects(&mut self, stereo: &mut [StereoFrame]) {
+        if let Some(compressor) = &mut self.compressor {
+            compressor.process(stereo);
+        }
         if let Some(chorus) = &mut self.chorus {
             chorus.process(stereo);
         }
@@ -1676,6 +1792,9 @@ impl OutputStage {
             tail.stop_tail();
         }
         self.delay.clear();
+        if let Some(compressor) = &mut self.compressor {
+            compressor.reset();
+        }
         if let Some(chorus) = &mut self.chorus {
             chorus.reset();
         }
@@ -1689,6 +1808,7 @@ impl OutputStage {
 }
 
 enum MidiSource {
+    Osc(std::net::UdpSocket),
     Sequencer(InputSelector),
     Ump(PathBuf),
 }
@@ -1701,7 +1821,9 @@ fn play(source: MidiSource, device: &str, options: Options<'_>) -> Result<(), Bo
         midi_channel,
         ump_group,
         mut live_routes,
+        output_pairs,
         mpe_lower,
+        mpe_upper,
         program_bank,
         effect_graph,
         output,
@@ -1721,10 +1843,22 @@ fn play(source: MidiSource, device: &str, options: Options<'_>) -> Result<(), Bo
         }
     }
     if live_routes.is_empty() {
+        let group = ump_group.unwrap_or(0);
+        let default_channel = if mpe_upper.is_some() && mpe_lower.is_none() {
+            15
+        } else {
+            0
+        };
         live_routes.push(LiveRoute {
-            address: RouteAddress::new(ump_group.unwrap_or(0), midi_channel.unwrap_or(0)).unwrap(),
+            address: RouteAddress::new(group, midi_channel.unwrap_or(default_channel)).unwrap(),
             assignment: None,
         });
+        if mpe_lower.is_some() && mpe_upper.is_some() {
+            live_routes.push(LiveRoute {
+                address: RouteAddress::new(group, 15).unwrap(),
+                assignment: None,
+            });
+        }
     } else if ump_group.is_some() || midi_channel.is_some() {
         return Err("explicit routes cannot be combined with --ump-group or --midi-channel".into());
     }
@@ -1828,18 +1962,48 @@ fn play(source: MidiSource, device: &str, options: Options<'_>) -> Result<(), Bo
             used[id] = 0;
         }
     }
-    if let Some(count) = mpe_lower {
-        let base = primary.address.index();
-        let capacity = used[base + 1..base + 16]
-            .iter()
-            .take_while(|&&slot| slot == UNMAPPED_ROUTE)
-            .count();
-        if capacity == 0 || usize::from(count) > capacity {
-            return Err(format!("--mpe-lower has {capacity} contiguous member channels available before an assigned route").into());
+    if let (Some(lower), Some(upper)) = (mpe_lower, mpe_upper)
+        && lower + upper > 14
+    {
+        return Err("MPE zones overlap: two managers leave 14 member channels".into());
+    }
+    for (zone, count, peer_count) in [
+        (MpeZone::Lower, mpe_lower, mpe_upper),
+        (MpeZone::Upper, mpe_upper, mpe_lower),
+    ] {
+        let Some(count) = count else {
+            continue;
+        };
+        let group = primary.address.group();
+        let manager = RouteAddress::new(group, zone.manager_channel()).unwrap();
+        let Some(route) = routes.iter_mut().find(|r| {
+            r.address == manager && matches!(r.kind, InstrumentKind::Basic | InstrumentKind::Analog)
+        }) else {
+            return Err(format!(
+                "MPE {zone:?} requires a basic or analog live route on group {group}, channel {}",
+                manager.channel() + 1
+            )
+            .into());
+        };
+        let mut capacity = 0;
+        for number in 1..=15 {
+            let address = RouteAddress::new(group, zone.member_channel(number)).unwrap();
+            if used[address.index()] != UNMAPPED_ROUTE {
+                break;
+            }
+            capacity = number;
+            route_map[address.index()] = MPE_MEMBER_ROUTE;
         }
-        routes[0].synth.prepare_mpe_lower(count, capacity as u8);
-        route_map[base] = MPE_MANAGER_ROUTE;
-        route_map[base + 1..base + 1 + capacity].fill(MPE_MEMBER_ROUTE);
+        if capacity == 0 || !route.synth.prepare_mpe_zone(zone, count, capacity) {
+            return Err(format!("MPE {zone:?} has {capacity} contiguous member channels available before an assigned route").into());
+        }
+        if let Some(peer) = peer_count {
+            route.synth.set_mpe_peer_members(peer);
+        }
+        route_map[manager.index()] = match zone {
+            MpeZone::Lower => LOWER_MANAGER_ROUTE,
+            MpeZone::Upper => UPPER_MANAGER_ROUTE,
+        };
     }
     let (mut renderer, mut sender) = Renderer::from_routes(settings.rate, routes);
     if let Some((groovebox, tracks)) = song {
@@ -1848,6 +2012,16 @@ fn play(source: MidiSource, device: &str, options: Options<'_>) -> Result<(), Bo
         renderer.groovebox = Some(groovebox);
     }
     let graph_addresses: Vec<_> = renderer.routes.iter().map(|route| route.address).collect();
+    let mut pairs = 1;
+    for (address, pair) in output_pairs {
+        let route = renderer
+            .routes
+            .iter_mut()
+            .find(|route| route.address == address)
+            .ok_or("output pair refers to an unconfigured route")?;
+        route.output_pair = pair - 1;
+        pairs = pairs.max(pair);
+    }
     let catalog_channel = (enable_monitor && effect_graph.is_some()).then(ProgramCatalog::channel);
     let catalog = catalog_channel.as_ref().map(|(catalog, _)| catalog.clone());
     let prepared_graph = effect_graph
@@ -1895,6 +2069,28 @@ fn play(source: MidiSource, device: &str, options: Options<'_>) -> Result<(), Bo
     let midi_connected = Arc::new(AtomicBool::new(false));
     let input_status = Arc::clone(&midi_connected);
     std::thread::spawn(move || match source {
+        MidiSource::Osc(socket) => {
+            let mut buffer = [0u8; 128];
+            input_status.store(true, Ordering::Release);
+            loop {
+                match socket.recv(&mut buffer) {
+                    Ok(n) => {
+                        if let Some((address, message)) =
+                            raspberry_pi_synth::hardware::osc::decode(&buffer[..n])
+                        {
+                            sender.dispatch(Instant::now(), address, message, &route_map);
+                        }
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(error) => {
+                        eprintln!("OSC input stopped: {error}");
+                        input_status.store(false, Ordering::Release);
+                        sender.send(Instant::now(), Message::InputReset);
+                        break;
+                    }
+                }
+            }
+        }
         MidiSource::Sequencer(source) => read_midi(source, route_map, sender, input_status),
         MidiSource::Ump(path) => read_ump(path, route_map, sender, input_status),
     });
@@ -1909,7 +2105,7 @@ fn play(source: MidiSource, device: &str, options: Options<'_>) -> Result<(), Bo
         if let Some(presets) = &mut presets {
             presets.service(&mut renderer);
         }
-        let (pcm, config) = match pcm_output::open(device, settings) {
+        let (pcm, config) = match pcm_output::open_pairs(device, settings, pairs) {
             Ok(opened) => opened,
             Err(error) if device_unavailable(&error) => {
                 if !unavailable_reported {
@@ -1940,18 +2136,29 @@ fn play(source: MidiSource, device: &str, options: Options<'_>) -> Result<(), Bo
         } = config;
         let io = pcm.io_bytes();
         eprintln!(
-            "PCM {device}: {rate} Hz {} stereo, {period} frames/period, {buffer} frames/buffer",
-            encoding.name()
+            "PCM {device}: {rate} Hz {} / {} channels, {period} frames/period, {buffer} frames/buffer",
+            encoding.name(),
+            pairs * 2
         );
         let lookback = Duration::from_secs_f64(period as f64 / f64::from(rate));
         let mut mono = vec![0.0; period];
         let mut stereo = vec![[0.0; 2]; period];
         let mut scratch = vec![[0.0; 2]; period];
-        let mut bytes = vec![0; period * encoding.frame_bytes()];
+        for route in &mut renderer.routes {
+            if route.output_pair != 0 {
+                route.separate_mix.resize(period, [0.0; 2]);
+            }
+        }
+        let mut buses = if pairs > 1 {
+            vec![[0.0; 2]; period * pairs]
+        } else {
+            Vec::new()
+        };
+        let mut bytes = vec![0; period * pairs * encoding.frame_bytes()];
         if reopening {
             renderer.restart_pcm(Instant::now());
         }
-        let mut result = write_block(&pcm, &io, &bytes, encoding, &mut xruns);
+        let mut result = pcm_output::write_pairs(&pcm, &io, &bytes, encoding, pairs, &mut xruns);
         while result.is_ok() {
             if let Some(presets) = &mut presets {
                 presets.service(&mut renderer);
@@ -1963,13 +2170,28 @@ fn play(source: MidiSource, device: &str, options: Options<'_>) -> Result<(), Bo
                 &mut scratch,
                 &mut stereo,
             );
-            encoding.stereo_frames_f64(&stereo, &mut bytes);
+            if pairs == 1 {
+                encoding.stereo_frames_f64(&stereo, &mut bytes);
+            } else {
+                buses.fill([0.0; 2]);
+                for route in renderer.routes.iter().filter(|r| r.output_pair != 0) {
+                    for (frame, sample) in buses.chunks_exact_mut(pairs).zip(&route.separate_mix) {
+                        frame[route.output_pair][0] += sample[0];
+                        frame[route.output_pair][1] += sample[1];
+                    }
+                }
+                effects::limit_peaks_f64(&mut buses);
+                for (frame, sample) in buses.chunks_exact_mut(pairs).zip(&stereo) {
+                    frame[0] = *sample;
+                }
+                encoding.stereo_frames_f64(&buses, &mut bytes);
+            }
             if publisher.is_some() {
                 let elapsed = render_start.elapsed();
                 renderer.render_peak = Some(renderer.render_peak.unwrap_or_default().max(elapsed));
             }
             let previous_xruns = xruns;
-            result = write_block(&pcm, &io, &bytes, encoding, &mut xruns);
+            result = pcm_output::write_pairs(&pcm, &io, &bytes, encoding, pairs, &mut xruns);
             if xruns != previous_xruns {
                 eprintln!("PCM xruns since launch: {xruns}");
             }
@@ -2129,7 +2351,7 @@ fn simulate(options: Options<'_>) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-const USAGE: &str = "usage: synth <MIDI client:port> <PCM device> or synth --midi-names CLIENT PORT <PCM device> or synth --ump ENDPOINT <PCM device> [--ump-group 0–15 | --ump-route GROUP:CHANNEL ...] [--live-route GROUP:CHANNEL INSTRUMENT [SAMPLER_BANK] ...] [--mpe-lower MEMBERS] [--instrument NAME] [--sample-bank JSON] [--rhythm JSON | --groovebox JSON] [--chorus-mix VALUE] [--reverb-mix VALUE] [--preset PATH] [--program-bank DIRECTORY] [--effects-graph PATH] [--monitor] [--panel-gpio CHIP] [--panel-oled I2C] [--sample-rate HZ] [--pcm-format s16|s24|s32] [--period-frames N] [--midi-channel N] [--pan VALUE] [--mix-gain-db DB] [--delay-ms MS] [--delay-feedback VALUE] [--delay-mix VALUE] | synth --list-devices [--no-midi-ci] | synth --probe-pcm hw:DEVICE | synth --simulate [PCM and effects options] | synth --save-preset PATH [SOURCE] | synth --record-sample DEVICE OUTPUT.wav RATE CHANNELS FRAMES [--pcm-format s16|s32] | synth --cut-sample INPUT.wav OUTPUT.wav START END [CROSSFADE_FRAMES] | synth --trim-sample INPUT.wav OUTPUT.wav START END";
+const USAGE: &str = "usage: synth <MIDI client:port> <PCM device> or synth --midi-names CLIENT PORT <PCM device> or synth --ump ENDPOINT <PCM device> [--ump-group 0–15 | --ump-route GROUP:CHANNEL ...] [--live-route GROUP:CHANNEL INSTRUMENT [SAMPLER_BANK] ...] [--mpe-lower MEMBERS] [--mpe-upper MEMBERS] [--instrument NAME] [--sample-bank JSON] [--rhythm JSON | --groovebox JSON] [--output-pair GROUP:CHANNEL PAIR] [--compressor-db DB] [--chorus-mix VALUE] [--reverb-mix VALUE] [--preset PATH] [--program-bank DIRECTORY] [--effects-graph PATH] [--monitor] [--panel-gpio CHIP] [--panel-oled I2C] [--sample-rate HZ] [--pcm-format s16|s24|s32] [--period-frames N] [--midi-channel N] [--pan VALUE] [--mix-gain-db DB] [--delay-ms MS] [--delay-feedback VALUE] [--delay-mix VALUE] | synth --list-devices [--no-midi-ci] | synth --probe-pcm hw:DEVICE [--pairs N] | synth --osc-listen IP:PORT PCM [playback options] | synth --midi-cv CLIENT:PORT CHANNEL CALIBRATION.json | synth --simulate [PCM and effects options] | synth --save-preset PATH [SOURCE] | synth --record-sample DEVICE OUTPUT.wav RATE CHANNELS FRAMES [--pcm-format s16|s32] | synth --export-song SONG.json NEW.wav [--sample-rate HZ] [--repeats N] [--effects-graph GRAPH.json] | synth --cut-sample INPUT.wav OUTPUT.wav START END [CROSSFADE_FRAMES] | synth --trim-sample INPUT.wav OUTPUT.wav START END";
 
 #[derive(Clone, Copy)]
 struct RouteInstrument<'a> {
@@ -2153,7 +2375,9 @@ struct Options<'a> {
     midi_channel: Option<u8>,
     ump_group: Option<u8>,
     live_routes: Vec<LiveRoute<'a>>,
+    output_pairs: Vec<(RouteAddress, usize)>,
     mpe_lower: Option<u8>,
+    mpe_upper: Option<u8>,
     output: OutputOverrides,
     sound: SoundOptions<'a>,
     sampler_manifest: Option<&'a Path>,
@@ -2172,6 +2396,9 @@ fn parse_options(args: &[String], simulation: bool) -> Result<Options<'_>, Box<d
     let mut args = args.iter();
     while let Some(option) = args.next() {
         match option.as_str() {
+            "--compressor-db" if !simulation && options.sound.compressor_db.is_none() => {
+                options.sound.compressor_db = Some(args.next().ok_or(USAGE)?.parse()?);
+            }
             "--instrument" if !simulation && instrument.is_none() => {
                 instrument = Some(
                     InstrumentKind::parse(args.next().ok_or(USAGE)?)
@@ -2217,7 +2444,7 @@ fn parse_options(args: &[String], simulation: bool) -> Result<Options<'_>, Box<d
             "--program-bank" if !simulation && options.program_bank.is_none() => {
                 options.program_bank = Some(Path::new(args.next().ok_or(USAGE)?));
             }
-            "--ump-route" | "--live-route" if !simulation => {
+            "--ump-route" | "--live-route" | "--output-pair" if !simulation => {
                 let value = args.next().ok_or(USAGE)?;
                 let (group, channel) = value
                     .split_once(':')
@@ -2228,6 +2455,16 @@ fn parse_options(args: &[String], simulation: bool) -> Result<Options<'_>, Box<d
                     .ok_or("MIDI channel must be 1–16")?;
                 let address = RouteAddress::new(group.parse()?, channel)
                     .ok_or("UMP group must be 0–15 and MIDI channel 1–16")?;
+                if option == "--output-pair" {
+                    let pair = args.next().ok_or(USAGE)?.parse()?;
+                    if !(1..=16).contains(&pair)
+                        || options.output_pairs.iter().any(|(a, _)| *a == address)
+                    {
+                        return Err("assign each route once to an output pair in 1–16".into());
+                    }
+                    options.output_pairs.push((address, pair));
+                    continue;
+                }
                 let assignment = if option == "--live-route" {
                     let name = args
                         .next()
@@ -2251,12 +2488,20 @@ fn parse_options(args: &[String], simulation: bool) -> Result<Options<'_>, Box<d
                     assignment,
                 });
             }
-            "--mpe-lower" if !simulation && options.mpe_lower.is_none() => {
+            "--mpe-lower" | "--mpe-upper" if !simulation => {
+                let slot = if option == "--mpe-lower" {
+                    &mut options.mpe_lower
+                } else {
+                    &mut options.mpe_upper
+                };
+                if slot.is_some() {
+                    return Err(format!("duplicate {option}").into());
+                }
                 let count = args.next().ok_or(USAGE)?.parse::<u8>()?;
                 if count > 15 {
-                    return Err("--mpe-lower expects 0–15 member channels".into());
+                    return Err(format!("{option} expects 0–15 member channels").into());
                 }
-                options.mpe_lower = Some(count);
+                *slot = Some(count);
             }
             "--ump-group" if !simulation && options.ump_group.is_none() => {
                 let group = args.next().ok_or(USAGE)?.parse::<u8>()?;
@@ -2367,17 +2612,134 @@ fn list_devices(probe_midi_ci: bool) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+fn export_song(song: &Path, wav: &Path, options: &[String]) -> Result<(), Box<dyn Error>> {
+    let mut rate = 48_000u32;
+    let mut repeats = 1u32;
+    let mut graph = None;
+    let mut args = options.iter();
+    while let Some(flag) = args.next() {
+        let value = args.next().ok_or("missing export option value")?;
+        match flag.as_str() {
+            "--sample-rate" => rate = value.parse()?,
+            "--repeats" => repeats = value.parse()?,
+            "--effects-graph" => graph = Some(Path::new(value)),
+            _ => return Err(format!("unknown export option {flag}").into()),
+        }
+    }
+    if !RATES.contains(&rate) {
+        return Err("unsupported WAV sample rate".into());
+    }
+    if wav.exists() {
+        return Err("WAV destination already exists".into());
+    }
+    let (mut song, mut routes, mut remaining) = Groovebox::prepare(
+        song,
+        rate,
+        0,
+        Patch::default(),
+        &mut BankCache::default(),
+        Some(repeats),
+    )?;
+    for route in &mut routes {
+        if let Some(sampler) = route
+            .instrument
+            .as_mut()
+            .and_then(StereoInstrument::sampler_mut)
+        {
+            sampler.set_offline_streaming();
+        }
+    }
+    if let Some(path) = graph {
+        let graph = effects::EffectGraph::load(path)?;
+        for route in &mut routes {
+            route.output.rack = Some(graph.prepare_route(rate, route.address)?);
+        }
+    }
+    let directory = wav
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let mut temp = tempfile::NamedTempFile::new_in(directory)?;
+    let mut writer = hound::WavWriter::new(
+        std::io::BufWriter::new(temp.as_file_mut()),
+        hound::WavSpec {
+            channels: 2,
+            sample_rate: rate,
+            bits_per_sample: 32,
+            sample_format: hound::SampleFormat::Int,
+        },
+    )?;
+    let mut mono = [0.0; 512];
+    let mut stereo = [[0.0; 2]; 512];
+    let mut mix = [[0.0; 2]; 512];
+    while remaining != 0 {
+        let len = remaining.min(mix.len() as u64) as usize;
+        let block = &mut mix[..len];
+        block.fill([0.0; 2]);
+        for route in &mut routes {
+            route.cursor = 0;
+        }
+        song.begin_block(len);
+        song.advance(&mut routes, len, &mut mono, &mut stereo, block);
+        for route in &mut routes {
+            route.render_to(len, &mut mono, &mut stereo, block);
+        }
+        effects::limit_peaks_f64(block);
+        for &sample in block.iter().flatten() {
+            writer.write_sample((sample * 2_147_483_648.0).round() as i32)?;
+        }
+        remaining -= len as u64;
+    }
+    for route in &mut routes {
+        if route
+            .instrument
+            .as_mut()
+            .and_then(StereoInstrument::sampler_mut)
+            .is_some_and(|sampler| sampler.stream_read_failed())
+        {
+            return Err("could not read a streamed sample while exporting".into());
+        }
+    }
+    writer.finalize()?;
+    temp.as_file().sync_all()?;
+    temp.persist_noclobber(wav)?;
+    Ok(())
+}
+
 pub fn run() -> Result<(), Box<dyn Error>> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     match args.as_slice() {
+        [mode, source, channel, config] if mode == "--midi-cv" => {
+            raspberry_pi_synth::hardware::cv::run(
+                InputSelector::address(source).ok_or("expected MIDI client:port")?,
+                channel.parse()?,
+                Path::new(config),
+            )
+        }
+        [mode, bind, device, options @ ..] if mode == "--osc-listen" => {
+            let socket = std::net::UdpSocket::bind(bind.parse::<std::net::SocketAddr>()?)?;
+            play(
+                MidiSource::Osc(socket),
+                device,
+                parse_options(options, false)?,
+            )
+        }
+        [mode, song, wav, options @ ..] if mode == "--export-song" => {
+            export_song(Path::new(song), Path::new(wav), options)
+        }
         [mode] if mode == "--list-devices" => list_devices(true),
         [mode, passive] if mode == "--list-devices" && passive == "--no-midi-ci" => {
             list_devices(false)
         }
-        [mode, device] if mode == "--probe-pcm" => {
+        [mode, device, options @ ..] if mode == "--probe-pcm" => {
+            let pairs = match options {
+                [] => 1,
+                [flag, n] if flag == "--pairs" => n.parse()?,
+                _ => return Err(USAGE.into()),
+            };
             println!(
                 "{}",
-                serde_json::to_string_pretty(&pcm_output::probe_playback(device)?)?
+                serde_json::to_string_pretty(&pcm_output::probe_playback_pairs(device, pairs)?)?
             );
             Ok(())
         }

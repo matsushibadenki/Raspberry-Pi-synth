@@ -139,15 +139,15 @@ impl Scenes {
         self.recall_slot(slot)
     }
 
+    pub fn has_pending_changes(&self) -> bool {
+        self.dirty != 0
+    }
+
     pub fn flush(&mut self, saver: &mut save::Saver, budget: &mut usize) -> bool {
         while self.dirty != 0 && *budget > 0 {
             let slot = self.dirty.trailing_zeros() as usize;
             let mixes = self.slots[slot].expect("only captured scenes are queued");
-            if saver
-                .updates
-                .push(save::Update::Scene { slot, mixes })
-                .is_err()
-            {
+            if !saver.send_change(save::Update::Scene { slot, mixes }) {
                 return false;
             }
             self.dirty &= !(1 << slot);

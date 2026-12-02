@@ -48,15 +48,15 @@ target/release/synth 20:0 hw:CARD=USB,DEV=0 \
 
 **日本語**　MPEコントローラーをLower Zoneに設定し、上の例ではチャンネル1をマネージャー、2〜9をメンバーにします。`--mpe-lower N` は起動時のメンバー数（0〜15）です。先頭ライブルートのチャンネル1に `basic` または `analog` を指定してください。ALSA Sequencerと、UMP上のMIDI 1.0 Channel Voiceメッセージに対応します。ゾーン外のチャンネルには別の音源を割り当てられます。
 
-メンバーのピッチベンドの初期値は±48半音、CC74は64を中心に音色のカットオフを1/8〜8倍、チャンネルプレッシャーは発音ゲインを1〜2倍にします。ベンドは5 ms、カットオフとゲインは10 msで平滑化します。マネージャーのベンド（±2半音）、サステインペダル、Program Changeはゾーン全体に作用します。ゾーン全体で8ボイスを共有し、同一メンバーで重ねた音には同じ表現がかかります。発音前のコントローラー値も反映します。モニターの `routes[].mpe_lower_members` で設定を確認できます。ソング録音は従来のノート・ベロシティ・ゲート形式です。
+メンバーのピッチベンドの初期値は±48半音、CC74は64を中心に音色のカットオフを1/8〜8倍、チャンネルプレッシャーは発音ゲインを1〜2倍にします。ベンドは5 ms、カットオフとゲインは10 msで平滑化します。マネージャーのベンド（±2半音）、サステインペダル、Program Changeはゾーン全体に作用します。ゾーン全体で8ボイスを共有し、同一メンバーで重ねた音には同じ表現がかかります。発音前のコントローラー値も反映します。モニターの `routes[].mpe_lower_members` で設定を確認できます。先頭ライブルートのメンバー表現をソングに録音できます。[録音手順](groovebox.md#mpe-loop-expression)
 
 **English**　Set the controller to the lower zone. The example uses channel 1 as manager and channels 2–9 as members. Set `--mpe-lower N` to the initial size (0–15) and select `basic` or `analog` on channel 1 of the first live route. Use ALSA Sequencer or MIDI 1.0 Channel Voice packets over UMP. Channels outside the zone remain available for other live instruments.
 
-Member pitch bend defaults to ±48 semitones. CC74 scales the patch cutoff from 1/8 to 8 times its value, centered at 64. Channel pressure scales note gain from 1 to 2. Bend ramps take 5 ms and cutoff and gain ramps take 10 ms. Manager bend (±2 semitones), sustain and Program Change affect the zone. The zone shares eight voices. Notes held on the same member share expression, including controller values sent before Note On. Read the configured size in `routes[].mpe_lower_members`. Song recording retains its note, velocity and gate format.
+Member pitch bend defaults to ±48 semitones. CC74 scales the patch cutoff from 1/8 to 8 times its value, centered at 64. Channel pressure scales note gain from 1 to 2. Bend ramps take 5 ms and cutoff and gain ramps take 10 ms. Manager bend (±2 semitones), sustain and Program Change affect the zone. The zone shares eight voices. Notes held on the same member share expression, including controller values sent before Note On. Read the configured size in `routes[].mpe_lower_members`. The first live route can record member expression into song loops. [Recording setup](groovebox.md#mpe-loop-expression)
 
 **简体中文**　将控制器设为下部区域。示例中通道 1 为管理通道，通道 2–9 为成员通道。`--mpe-lower N` 指定初始成员数（0–15）。请在首条实时路由的通道 1 上选择 `basic` 或 `analog`。支持 ALSA Sequencer 和 UMP 上的 MIDI 1.0 通道语音消息。区域外的通道仍可分配其他音源。
 
-成员通道的默认弯音范围为 ±48 个半音。CC74 以 64 为中心，将音色截止频率缩放至 1/8–8 倍。通道压力将发音增益缩放至 1–2 倍。弯音平滑时间为 5 ms，截止频率与增益为 10 ms。管理通道的弯音（±2 个半音）、延音踏板和 Program Change 作用于整个区域。全区共用八个声部，同一成员通道上按住的音符共享表情，起音前发送的控制值也会生效。通过 `routes[].mpe_lower_members` 查看区域大小。歌曲录音沿用音符、力度和门长格式。
+成员通道的默认弯音范围为 ±48 个半音。CC74 以 64 为中心，将音色截止频率缩放至 1/8–8 倍。通道压力将发音增益缩放至 1–2 倍。弯音平滑时间为 5 ms，截止频率与增益为 10 ms。管理通道的弯音（±2 个半音）、延音踏板和 Program Change 作用于整个区域。全区共用八个声部，同一成员通道上按住的音符共享表情，起音前发送的控制值也会生效。通过 `routes[].mpe_lower_members` 查看区域大小。首条实时路由可将成员表情录入歌曲循环。[录制步骤](groovebox.md#mpe-loop-expression)
 
 ### Controller configuration during playback
 
@@ -79,6 +79,37 @@ Member pitch bend defaults to ±48 semitones. CC74 scales the patch cutoff from 
 | `routes[].mpe.capacity` | 拡張できるメンバー数の上限 | Available member channels | 可用成员数上限 |
 | `routes[].mpe.manager_bend_semitones` / `member_bend_semitones` | ベンド幅（半音） | Bend ranges in semitones | 弯音范围（半音） |
 | `routes[].mpe.rejected_zone_changes` | 容量を超えた要求の累計 | Requests exceeding capacity | 超出容量的请求总数 |
+
+## MPE upper zone
+
+```sh
+target/release/synth 20:0 hw:CARD=USB,DEV=0 \
+  --live-route 0:1 basic --live-route 0:16 analog \
+  --mpe-lower 6 --mpe-upper 8 --sample-rate 384000 --pcm-format s32 --monitor
+```
+
+| Zone | Manager | Members in this example |
+| --- | ---: | --- |
+| Lower | 1 | 2–7 |
+| Upper | 16 | 15–8 |
+
+**日本語**　Upper Zoneだけなら `--instrument analog --mpe-upper 8` で起動できます。マネージャーはチャンネル16で、RPN 6（CC101=0、CC100=6、CC6=メンバー数）を受け付けます。RPN 0、サステイン、Program Changeはゾーンごとに独立します。RPN 0をチャンネル16へ送るとマネージャーのベンド幅、アクティブなメンバーへ送るとそのゾーンの全メンバーのベンド幅が変わります。
+
+両ゾーンを使う場合は同じグループにマネージャーを2つ予約します。メンバーは合計14チャンネルまでです。拡張先をもう一方のゾーンが使用中なら、先にそのゾーンを縮小してから拡張します。既存のライブルートとソングトラックも保護します。ソング録音とパネルの操作対象は先頭ルートです。
+
+**English**　For upper zone alone, start with `--instrument analog --mpe-upper 8`. Channel 16 accepts RPN 6 (CC101=0, CC100=6, CC6=member count). Each zone has its own bend ranges, sustain and Program Change. Send RPN 0 on channel 16 for the manager bend range, or on any active upper member for the bend range of all upper members.
+
+With both zones configured, two managers in the same group leave up to 14 member channels in total. To expand into channels held by the other zone, shrink that zone first. Assigned live routes and song tracks also limit expansion. The first route supplies song recording and panel controls.
+
+**简体中文**　单独使用上部区域时，可通过 `--instrument analog --mpe-upper 8` 启动。通道 16 接受 RPN 6（CC101=0、CC100=6、CC6=成员数）。两个区域分别处理弯音范围、延音踏板和 Program Change。在通道 16 发送 RPN 0 可设置管理通道的弯音范围，在任一活动成员通道发送则可设置该区域所有成员的弯音范围。
+
+同时启用两个区域会在同一组内预留两个管理通道，共可使用 14 个成员通道。扩展前请先在另一区域释放所需通道。系统也会保留已分配的实时路由和歌曲轨道。歌曲录音与面板操作使用第一条路由。
+
+| Monitor field | 日本語 | English | 简体中文 |
+| --- | --- | --- | --- |
+| `routes[].mpe.zone` | ゾーン種別 | Zone (`lower` or `upper`) | 区域类型 |
+| `routes[].mpe.active_members` | 現在のメンバー数 | Active member count | 当前成员数 |
+| `routes[].mpe.available_members` | 現時点で設定できる総メンバー数の上限 | Maximum total size with the other zone as configured | 考虑另一区域后的成员数上限 |
 
 [MIDI Association MPE specification](https://midi.org/mpe-midi-polyphonic-expression)
 
@@ -284,3 +315,11 @@ Enable CC65 before holding a key to roll with alternating strike positions and f
 膜・金属板と打点の資料 / Membrane, plate, and strike-position references / 鼓膜、金属板与击打位置参考
 
 [Fletcher, The nonlinear physics of musical instruments](https://www.phys.unsw.edu.au/music/people/publications/Fletcher1999a.pdf) · [Yamaha Timpani](https://www.yamaha.com/en/musical_instrument_guide/timpani/play/play003.html)
+
+## MIDI pressure / MIDIプレッシャー / MIDI 压力
+
+The basic and analog engines smooth MIDI 2.0 polyphonic key pressure per key and channel pressure per route, using the full 32-bit value for gain. MIDI 1.0 key pressure uses the same key mapping. An MPE member channel keeps its existing pressure control.
+
+基本音源とアナログ音源は、MIDI 2.0のポリプレッシャーを鍵盤ごと、チャンネルプレッシャーをルートごとに32ビット値からゲインへ変換し、滑らかに適用します。MIDI 1.0のキープレッシャーも同じ鍵盤割り当てを使います。MPEのメンバーチャンネルでは従来のプレッシャー操作を利用できます。
+
+基础与模拟音源将 MIDI 2.0 的复音按键压力按键位、通道压力按路由平滑映射到增益，并保留 32 位输入精度。MIDI 1.0 的按键压力使用相同的键位映射，MPE 成员通道支持原有压力控制。

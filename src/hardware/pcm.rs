@@ -165,6 +165,16 @@ pub struct FormatSupport {
 /// Checks joint stereo format and rate constraints on a native device. This
 /// refines ALSA's parameters without starting or streaming audio.
 pub fn probe_playback(device: &str) -> alsa::Result<Vec<FormatSupport>> {
+    probe_playback_pairs(device, 1)
+}
+
+pub fn probe_playback_pairs(device: &str, pairs: usize) -> alsa::Result<Vec<FormatSupport>> {
+    if !(1..=16).contains(&pairs) {
+        return Err(alsa::Error::new(
+            "unsupported output pair count",
+            libc::EINVAL,
+        ));
+    }
     if !device.starts_with("hw:") {
         return Err(alsa::Error::new(
             "probe requires a native hw: device",
@@ -177,7 +187,7 @@ pub fn probe_playback(device: &str) -> alsa::Result<Vec<FormatSupport>> {
         let hw = HwParams::any(&pcm)?;
         hw.set_rate_resample(false)?;
         hw.set_access(Access::RWInterleaved)?;
-        hw.set_channels(CHANNELS as u32)?;
+        hw.set_channels((pairs * CHANNELS) as u32)?;
         if hw.set_format(encoding.format()).is_ok() {
             let sample_rates_hz = RATES
                 .into_iter()
@@ -195,6 +205,16 @@ pub fn probe_playback(device: &str) -> alsa::Result<Vec<FormatSupport>> {
 }
 
 pub fn open(device: &str, settings: Settings) -> alsa::Result<(PCM, Config)> {
+    open_pairs(device, settings, 1)
+}
+
+pub fn open_pairs(device: &str, settings: Settings, pairs: usize) -> alsa::Result<(PCM, Config)> {
+    if !(1..=16).contains(&pairs) {
+        return Err(alsa::Error::new(
+            "unsupported output pair count",
+            libc::EINVAL,
+        ));
+    }
     if !RATES.contains(&settings.rate)
         || settings
             .period_override
@@ -213,7 +233,7 @@ pub fn open(device: &str, settings: Settings) -> alsa::Result<(PCM, Config)> {
         }
         hw.set_access(Access::RWInterleaved)?;
         hw.set_format(settings.encoding.format())?;
-        hw.set_channels(CHANNELS as u32)?;
+        hw.set_channels((pairs * CHANNELS) as u32)?;
         hw.set_rate(settings.rate, ValueOr::Nearest)?;
         hw.set_period_size_near(settings.period().into(), ValueOr::Nearest)?;
         hw.set_buffer_size_near((3 * settings.period()).into())?;
@@ -253,9 +273,26 @@ pub fn write_block(
     encoding: Encoding,
     xruns: &mut u64,
 ) -> alsa::Result<()> {
+    write_pairs(pcm, io, samples, encoding, 1, xruns)
+}
+
+pub fn write_pairs(
+    pcm: &PCM,
+    io: &IO<'_, u8>,
+    samples: &[u8],
+    encoding: Encoding,
+    pairs: usize,
+    xruns: &mut u64,
+) -> alsa::Result<()> {
+    if !(1..=16).contains(&pairs) {
+        return Err(alsa::Error::new(
+            "unsupported output pair count",
+            libc::EINVAL,
+        ));
+    }
     write_pcm(
         samples,
-        encoding.frame_bytes(),
+        encoding.frame_bytes() * pairs,
         xruns,
         |samples| io.writei(samples),
         |error| pcm.try_recover(error, true),

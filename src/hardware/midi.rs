@@ -181,12 +181,17 @@ pub fn decode_routed(event: &Event<'_>) -> Option<(RouteAddress, Message)> {
             };
             (control.channel, message)
         }
-        EventType::Noteon | EventType::Noteoff => {
+        EventType::Noteon | EventType::Noteoff | EventType::Keypress => {
             let note = event.get_data::<EvNote>()?;
             if note.note > 127 || note.velocity > 127 {
                 return None;
             }
-            let message = if event.get_type() == EventType::Noteon && note.velocity != 0 {
+            let message = if event.get_type() == EventType::Keypress {
+                Message::PolyPressure {
+                    note: note.note,
+                    value: crate::midi::ControlValue::Midi1(note.velocity),
+                }
+            } else if event.get_type() == EventType::Noteon && note.velocity != 0 {
                 Message::NoteOn {
                     note: note.note,
                     velocity: note.velocity,

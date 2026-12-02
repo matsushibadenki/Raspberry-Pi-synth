@@ -89,6 +89,7 @@ struct Voice {
     step: f64,
     saw_table: usize,
     velocity: f64,
+    pressure_gain: Ramp,
     expression: Option<VoiceExpression>,
     pedal_held: bool,
     envelope: Envelope,
@@ -190,6 +191,8 @@ pub struct PolySynth {
     voices: [VoiceSlot; VOICE_COUNT],
     notes: [NoteOrder; 128],
     members: Box<[Member]>,
+    mpe_zone: crate::midi::MpeZone,
+    mpe_limit: u8,
     active_members: u8,
     manager_range: u8,
     member_range: u8,
@@ -205,6 +208,7 @@ pub struct PolySynth {
     saw_mix: Ramp,
     pitch_ratio: Ramp,
     sustain_pedal: bool,
+    channel_pressure: f64,
     attack_frames: u32,
     decay_frames: u32,
     release_frames: u32,
@@ -241,6 +245,8 @@ impl PolySynth {
             }),
             notes: [NoteOrder::default(); 128],
             members: Box::default(),
+            mpe_zone: crate::midi::MpeZone::Lower,
+            mpe_limit: 0,
             active_members: 0,
             manager_range: 2,
             member_range: 48,
@@ -263,6 +269,7 @@ impl PolySynth {
             saw_mix: Ramp::new(0.0),
             pitch_ratio: Ramp::new(1.0),
             sustain_pedal: false,
+            channel_pressure: 0.0,
             attack_frames: Self::frames(sample_rate, parameters.attack_ms),
             decay_frames: Self::frames(sample_rate, parameters.decay_ms),
             release_frames: Self::frames(sample_rate, parameters.release_ms),
@@ -368,8 +375,13 @@ impl PolySynth {
         if step >= 0.5 {
             return;
         }
-        let member_bend = if member.is_some() {
-            (f64::from(self.member_range) / 12.0).exp2()
+        let member_bend = if let Some(index) = member {
+            (f64::from(
+                self.members[index]
+                    .playback_range
+                    .unwrap_or(self.member_range),
+            ) / 12.0)
+                .exp2()
         } else {
             1.0
         };
@@ -415,6 +427,7 @@ impl PolySynth {
             step,
             saw_table,
             velocity,
+            pressure_gain: Ramp::new(1.0 + self.channel_pressure),
             expression,
             pedal_held: false,
             envelope: Envelope::Attack {
@@ -438,6 +451,21 @@ impl PolySynth {
                 .max(self.pitch_ratio.target)
     }
 
+    pub(crate) fn pressure(&mut self, note: Option<u8>, unit: f64) {
+        if note.is_none() {
+            self.channel_pressure = unit;
+        }
+        for voice in self
+            .voices
+            .iter_mut()
+            .filter_map(|slot| slot.voice.as_mut())
+        {
+            if note.is_none_or(|key| key == voice.note) {
+                voice.pressure_gain.set(1.0 + unit, self.smooth_frames);
+            }
+        }
+    }
+
     fn saw_table_at_step(max_step: f64) -> usize {
         let harmonics = (0.499 / max_step)
             .floor()
@@ -455,7 +483,10 @@ impl PolySynth {
         {
             // Include outstanding ramps and the frozen expression of released keys.
             let bend = voice.expression.as_ref().map_or(1.0, |expr| {
-                member_limit.max(expr.bend.value).max(expr.bend.target)
+                let limit = self.members[expr.member]
+                    .playback_range
+                    .map_or(member_limit, |range| (f64::from(range) / 12.0).exp2());
+                limit.max(expr.bend.value).max(expr.bend.target)
             });
             voice.saw_table = Self::saw_table_at_step(voice.step * global * bend);
         }
@@ -567,6 +598,7 @@ impl PolySynth {
 
     /// Clears outstanding notes and fades all voices after input loss.
     pub fn release(&mut self) {
+        self.channel_pressure = 0.0;
         self.sustain_pedal = false;
         self.pitch_bend(0);
         self.manager_rpn = mpe::Rpn::default();
@@ -585,6 +617,7 @@ impl PolySynth {
 
     /// Clears all voices and tails immediately when there is no PCM stream.
     pub fn reset_voices(&mut self) {
+        self.channel_pressure = 0.0;
         self.sustain_pedal = false;
         self.manager_wheel = 0.0;
         self.pitch_ratio = Ramp::new(1.0);
@@ -651,6 +684,7 @@ impl PolySynth {
                 } else {
                     (pitch_ratio, filter, voice.velocity)
                 };
+                let velocity = velocity * voice.pressure_gain.tick();
                 let mut signal = 0.0;
                 if saw_mix < 1.0 {
                     signal += (1.0 - saw_mix) * lookup(&self.tables.sine, voice.phase);

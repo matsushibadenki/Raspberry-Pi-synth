@@ -45,11 +45,23 @@ Sequence up to eight tracks, record MIDI loops, and assign a mix scene to each s
 
 Assign a piano and sampler to separate channels with `--live-route 0:1 piano --live-route 0:2 sampler samples/bank.json`. Each route has its own voices, controllers and program selection. [Live MIDI route examples](docs/instruments.md#live-midi-routes)
 
-Use `--mpe-lower 8` with the basic or analog synth for independent finger pitch, brightness and pressure on channels 2–9. Channel 1 controls the whole zone. Use `--mpe-lower 0` for controller-led setup, RPN 6 to size the zone and RPN 0 to set the bend ranges. [MPE setup](docs/instruments.md#mpe-lower-zone)
+Use `--mpe-lower 8` (manager on channel 1) or `--mpe-upper 8` (manager on channel 16) for per-note pitch, brightness and pressure on the basic or analog synth. Combine the flags to play two independent zones. Start either zone at 0 for controller-led setup, use RPN 6 to set its size and RPN 0 to set its bend ranges. [MPE setup and dual-zone example](docs/instruments.md#mpe-upper-zone)
 
-The eight-voice sampler supports 384 kHz stereo recording and playback with signed 32-bit PCM. [Sampler setup and WAV formats](docs/sampler.md)
+Groovebox loops quantize note starts by default. Set `"recording_timing": "as_played"` in the song JSON to keep played onsets and repeated strikes within a step. Both modes preserve gate durations to 1/256 of a step for ordinary MIDI and MPE. They record per-note MPE bend, timbre and pressure from the first live route at 1/256-step resolution. Basic and analog tracks replay these gestures in sync with the internal clock or incoming MIDI Clock. [Loop recording and JSON example](docs/groovebox.md#mpe-loop-expression)
+
+The eight-voice sampler supports 384 kHz stereo PCM32, round-robin layers, streamed WAVs and granular playback. [Sampler setup and WAV formats](docs/sampler.md)
 
 Select piano, spectral synthesis, bowed strings, analog synth, winds, or orchestral percussion with `--instrument`. Use `--effects-graph` to load a Synth patch graph and reconfigure it during playback. [Instrument options and MIDI CC](docs/instruments.md) · [Effects graphs and live reload](docs/effects-graph.md)
+
+Use an ALSA MIDI bridge or immediate OSC messages to drive the synth, map a sensor to CC, send MIDI notes to a calibrated CV/Gate DAC, or assign routes to separate stereo outputs. [Performance I/O and examples](docs/performance-io.md)
+
+## Song export
+
+```sh
+synth --export-song song.json mix.wav --sample-rate 384000 --repeats 2
+```
+
+The Linux binary writes stereo PCM32 without opening a MIDI or PCM device. Use `--effects-graph effects.json` to include a patch graph. [Recording and export controls](docs/groovebox.md)
 
 ## Raspberry Pi validation
 

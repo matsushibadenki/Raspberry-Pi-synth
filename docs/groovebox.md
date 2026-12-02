@@ -70,11 +70,59 @@ Send CC76 on the first live MIDI route for internal start/stop. CC77 selects a p
 | 83 | 録音トラックを選択。設定ファイルの順番で0から / Select recording track by zero-based manifest order / 按清单顺序选择录音轨道，编号从 0 开始 |
 | 84 | 録音待機のオン・オフ / Arm or disarm recording / 开启或关闭录音待命 |
 
-先頭のライブ MIDI ルートから CC83・CC84 を送り、ソングまたはパターンの再生中に演奏します。押鍵は次のステップへそろえ、離鍵から長さを記録します。同じパターンのステップへ戻ると録音したノートが鳴ります。既存の打ち込みに重ね録りでき、同じステップ・ノートの録音は新しい演奏で置き換わります。打ち込みと録音を合わせて1ステップ最大8音です。録音を停止した際、次の境界を待っている押鍵は取り込みません。モニター音はライブ入力側の音源です。録音内容を残すには、終了前に下記の保存操作を行います。
+先頭のライブ MIDI ルートから CC83・CC84 を送り、ソングまたはパターンの再生中に演奏します。既定では発音を次のステップにそろえます。ゲート長は実際の押鍵から離鍵までを1ステップの1/256単位で記録するため、次の境界までに弾き終えた短音も再現できます。同じパターンのステップへ戻ると録音したノートが鳴ります。既存の打ち込みに重ね録りでき、同じ発音位置・音程・MPEメンバーの録音は新しい演奏で置き換わります。打ち込みと録音を合わせて1ステップ最大8音です。録音を停止した際、次の境界を待っている押鍵は取り込みません。モニター音はライブ入力側の音源です。録音内容を残すには、終了前に下記の保存操作を行います。
 
-Send CC83 and CC84 on the first live route, then play while the song or pattern runs. Each Note On is aligned to the next step and Note Off determines its gate length. The recording plays when the pattern revisits that step. Overdubs layer with the authored pattern. A recording replaces the same pitch at the same step, and up to eight hits play per step with recorded notes taking precedence. Disarming drops notes still waiting for a step boundary. Live monitoring uses the live input instrument. Use the save control below to keep recordings across restarts.
+Send CC83 and CC84 on the first live route, then play while the song or pattern runs. By default, playback aligns each onset to the next step. The gate measures time from the actual key press to release in units of 1/256 of a step, even when both arrive before the next boundary. The recording plays when the pattern revisits that step. Overdubs layer with the authored pattern. A recording replaces the same pitch at the same onset for the same member, and up to eight hits play per step with recorded notes taking precedence. Disarming drops notes still waiting for a step boundary. Live monitoring uses the live input instrument. Use the save control below to keep recordings across restarts.
 
-在第一条实时路由发送 CC83 和 CC84，然后在歌曲或节奏型播放时演奏。按键对齐到下一步，离键确定音符时长。节奏型再次经过该步时播放录音。录音可叠加到原节奏型，同一步相同音高由新录音替换。每步最多播放八个音符，优先播放录音。解除录音时丢弃尚未到达步边界的按键。试听使用实时输入音源，要在重启后保留录音，请在退出前执行下面的保存操作。
+在第一条实时路由发送 CC83 和 CC84，然后在歌曲或节奏型播放时演奏。默认将起音对齐到下一步。从实际按键到松键按每步的 1/256 记录时长，即使在下一步之前就松键，也能还原短音。节奏型再次经过该步时播放录音。录音可叠加到原节奏型，同一起音位置、同一成员的相同音高由新录音替换。每步最多播放八个音符，优先播放录音。解除录音时丢弃尚未到达步边界的按键。试听使用实时输入音源，要在重启后保留录音，请在退出前执行下面的保存操作。
+
+### Recording timing
+
+| `song.json` | 日本語 | English | 简体中文 |
+| --- | --- | --- | --- |
+| `"recording_timing": "grid"` | 次のステップにそろえる（既定） | Align new notes to the next step (default) | 新音符对齐到下一步（默认） |
+| `"recording_timing": "as_played"` | 弾いた位置を1/256ステップ単位で残す | Keep played onsets to 1/256 of a step | 按每步的 1/256 保留实际起音位置 |
+
+この項目はソングの最上位に指定し、新規録音に適用します。たとえばステップ後半で弾いた音は、CC89で保存すると `onset_fraction` が128〜255になります。同じ音程をステップ内の異なる位置で弾けば、連打として残ります。音の長さとMPE表現はそれぞれの発音から測り、次のステップにまたがっても再生します。
+
+Set this field at the top level of the song. It applies to new recordings. For example, a hit halfway through a step is saved by CC89 with `onset_fraction` set to 128. Repeated strikes at different positions in the same step remain separate. Gate duration and MPE expression are relative to each onset and can extend into subsequent steps. An omitted `onset_fraction` plays at the step boundary.
+
+此选项位于歌曲 JSON 的顶层，适用于新录制的音符。例如，半步时按下的音符通过 CC89 保存后，其 `onset_fraction` 为 128。一步内在不同时刻连击同一音高时，每次起音都单独保留。时长与 MPE 表情从各自的起音算起，可以跨步播放。省略 `onset_fraction` 时从步首播放。
+
+### MPE loop expression
+
+```sh
+synth 20:0 hw:CARD=DAC,DEV=0 --instrument basic --mpe-upper 4 \
+  --groovebox song.json --sample-rate 384000 --pcm-format s32
+```
+
+**日本語**　上のソング例では、チャンネル16に CC83=0、CC84=127、CC76=127 を順に送ると、チャンネル12〜15で弾いた演奏を先頭の `analog` トラックに録音できます。各音の押鍵時にメンバーのピッチベンド、ベンド幅、CC74、プレッシャーを記録し、押鍵からの経過を1ステップの1/256単位で記録します。次のステップ境界より前に離鍵した音でも、その間の変化を取り込みます。別のメンバーが同じ音程を弾いても、それぞれの表情と長さが残ります。
+
+1音につき開始点を含めて最大8点です。同じ位置に届いた複数の操作は最終値にまとめます。上限を超えると開始点と最新点を残し、ベンド・音色・圧力の曲線形状への影響が小さい中間点を間引きます。内部クロックではスウィングを含むステップ長に、外部同期では受信したMIDI Clockのパルス間隔に合わせます。`basic` と `analog` は各点を既存の音源の平滑化で再生し、他の音源はノートとベロシティを再生します。CC89で表情も保存します。コピー・移動・アンドゥの対象には表情も含まれます。
+
+**English**　With the example song above, send CC83=0, CC84=127 and CC76=127 on channel 16, then play channels 12–15 to record into the first analog track. Each note captures the member's pitch bend, bend range, CC74 and pressure at key-down. Changes are timed from key-down in units of 1/256 of a step, including gestures completed before the next quantized onset. Members playing the same pitch retain separate gates and expression.
+
+Each note stores up to eight points including the onset. Controls arriving at the same position share their final values. When full, the recorder keeps the first and latest points and removes an interior point with the smallest effect on the shape of the bend, timbre and pressure curves. Internal playback follows the swung step duration. External playback estimates the interval between MIDI clocks and realigns at every pulse. Basic and analog tracks replay the points with synth smoothing. Other instruments play the notes and velocity. CC89 saves the curves, which also follow notes through copy, move and undo.
+
+**简体中文**　在上面的歌曲示例中，通过通道 16 依次发送 CC83=0、CC84=127、CC76=127，然后在通道 12–15 演奏，即可录入第一条模拟音源轨道。按键时记录成员的弯音、弯音范围、CC74 和压力，以按键时刻为起点，按每步的 1/256 记录变化；在下一步开始前就松开的短音也能保留表情。不同成员演奏相同音高时，各自保留时长和表情。
+
+每个音符最多保存八个控制点，包含起音。同一位置的多个操作合并为最终值。超过上限时保留起点和最新点，删减对弯音、音色和压力曲线形状影响较小的中间点。内部时钟按含摇摆的步长回放；外部同步根据 MIDI Clock 脉冲间隔估算步内时间，并在每个脉冲重新对齐。基础与模拟音源使用现有平滑处理回放表情，其他音源回放音符和力度。CC89 保存表情曲线，复制、移动和撤销也会保留曲线。
+
+`fraction` はステップ内の位置（0〜255）で、省略時は0です。下の録音例では、半ステップ後にベンドとプレッシャーが変わり、3/4ステップ後に離鍵します。録音ノートの `release_fraction` は最後のステップに占める長さを1/256単位で表し、0または省略時は `gate_steps` の整数ステップすべてを使います。
+
+The optional `fraction` ranges from 0 to 255 and defaults to zero for existing songs. Here the bend and pressure change halfway through the first step and the note releases at three quarters. On recorded notes, `release_fraction` gives the occupied part of the last gate step in units of 1/256. Zero or omission uses all of the final step. The member number counts outwards from either zone manager.
+
+`fraction` 表示步内位置（0–255），省略时为 0。此例中的弯音和压力在半步时变化，音符在四分之三步时松开。录制音符的 `release_fraction` 以 1/256 步表示最后一步占用的时长，取 0 或省略时使用完整的最后一步。
+
+```json
+{
+  "member": 1, "note": 60, "velocity": 51602, "gate_steps": 1, "release_fraction": 192,
+  "expression": [
+    {"step": 0, "value": {"bend": 0, "bend_range": 48, "timbre": 64, "pressure": 0}},
+    {"step": 0, "fraction": 128, "value": {"bend": 2048, "bend_range": 48, "timbre": 64, "pressure": 80}}
+  ]
+}
+```
 
 ## MIDI ループの保存 / Save MIDI loops / 保存 MIDI 循环
 
@@ -101,6 +149,19 @@ Send CC89 on through the first live MIDI route to save recordings and mix state 
 `pattern` and `step` are zero-based. `velocity` is 16-bit.
 
 `pattern` 和 `step` 从零开始，`velocity` 为 16 位。
+
+### Recording and save status
+
+```sh
+curl -fsS http://127.0.0.1:8765/api/v1/snapshot |
+  jq '{save: .status.groovebox_save, tracks: [.routes[] | select(.track_mix != null) | {track: .track_mix.index, rejected: .recording_capacity_rejections}]}'
+```
+
+**日本語**　既存のSSHトンネルで、CC89を送った後の `state` を確認できます。モニターは1秒間隔のため、短い保存では完了だけが見える場合があります。起動時は `idle`、保存待ちは `queued`、書き込み中は `writing`、成功は `saved`、失敗は `failed` です。`saved` でも `unsaved_changes` が `true` なら、その保存の後に編集が残っています。もう一度CC89をオフからオンにして保存してください。`error` が `file_conflict` の場合はソングJSONが外部で変更されています。`write_error` の詳細はログに出ます。各トラックの `recording_capacity_rejections` は起動後の累計で、1ステップの録音枠8音を超えて新しく記録できなかった回数です。同じ位置のノートを置き換える重ね録りは件数を増やしません。
+
+**English**　Use the existing SSH tunnel. Short saves can finish between one-second snapshots. The CC89 save `state` starts at `idle` and progresses through `queued` and `writing` to `saved` or `failed`. A `saved` result with `unsaved_changes: true` means newer edits still need another CC89 off/on. A `file_conflict` error means the song changed on disk. See the log for details of a `write_error`. Each track’s `recording_capacity_rejections` counts new notes refused by the eight-hit recording limit per step since startup. Overdubs that replace an existing hit at the same onset do not increment it.
+
+**简体中文**　通过现有 SSH 隧道可以查看 CC89 的保存状态。监控每秒采样一次，较快的保存可能只显示最终状态。`state` 初始为 `idle`，依次经过排队 `queued` 和写入 `writing`，最后为成功 `saved` 或失败 `failed`。若状态为 `saved` 而 `unsaved_changes` 为 `true`，说明仍有后续编辑需要保存，请再次将 CC89 从关切到开。`file_conflict` 表示歌曲文件已被外部修改，`write_error` 的详情见日志。每条轨道的 `recording_capacity_rejections` 从启动时开始累计，表示因每步八音上限而未能录入的新音符数。在同一起音位置覆盖已有音符不会增加计数。
 
 ## MIDI ループの消去 / Erase MIDI loops / 清除 MIDI 循环
 
@@ -308,3 +369,28 @@ A new valid CC60 replaces the jump. A stopped transport or an out-of-range secti
 **简体中文**　例如副歌在歌曲第 3 段，播放时向第一条实时 MIDI 路由发送 `CC60=2`。当前节奏型播完这一遍后，会从副歌第 1 遍的第 0 步继续，并按歌曲编排播放。在单节奏型模式下也可以跳入歌曲。目标段落会调用已分配的场景，未分配则沿用当前混音。同一边界有 CC57 场景预约时优先使用该预约。
 
 再次发送有效的 CC60 会更新跳转目标。停止期间或编号越界时忽略 CC60。CC61 仅取消段落跳转。后续有效的 CC77 或 CC82 选择、停止、MIDI Start、Song Position Pointer 定位或输入重置也会清除跳转预约。监控字段 `status.groovebox_playback.queued_section` 显示目标编号，无预约时为 `null`。预约仅在本次演奏中有效。
+
+## テイク・ペダル・書き出し / Takes, pedal and export / 叠录、踏板与导出
+
+| 操作 / Action / 操作 | 日本語 | English | 简体中文 |
+| --- | --- | --- | --- |
+| CC84 → CC46 / CC47 | CC84オンからオフまでが1テイク。解除後、CC46で直前のテイクを取り消し、CC47で戻す。 | Arm and disarm with CC84 to delimit a take. While disarmed, send CC46 to undo or CC47 to redo the last take. | CC84 开启到关闭为一次叠录。解除待命后用 CC46 撤销或用 CC47 重做最近一次叠录。 |
+| CC64 | 選択中の録音トラックにペダルの踏み替えを1/256ステップ単位で記録。 | Record pedal transitions on the selected track to 1/256 of a step. | 在所选轨道以每步 1/256 的精度录制踏板变化。 |
+| CC89 | 取り消し・やり直しやペダルを含む現在の演奏を保存。 | Save the current take and pedal edits, including undo or redo results. | 保存当前叠录与踏板编辑，包括撤销或重做后的结果。 |
+
+各操作は先頭のライブルートに送り、CC46・47はオフからオンで実行します。テイクは複数のトラックとパターンにまたがれます。後の編集が対象ステップと重なる場合、取り消しは見送ります。ペダルはソングの録音ステップに `"pedal":[{"fraction":128,"down":true}]` の形式で保存し、ループ先頭ではその位置の状態を復元、停止時には解放します。外部MIDI Clockが12パルス分（最短250 ms）途絶えると、シーケンサーを停止して保持音を解放します。ライブ入力は演奏を続けられます。再開はStartまたはContinueです。
+
+Send the controls on the first live route. CC46 and CC47 act on rising edges. A take can span tracks and patterns. An overlapping later edit prevents the take swap. Recorded steps store pedal changes as `"pedal":[{"fraction":128,"down":true}]`. Playback restores the pedal state at loop entry and releases it on stop. After twelve missing external clock intervals (at least 250 ms), the sequencer stops and releases its held notes. Live input remains playable. Send Start or Continue to resume.
+
+通过第一条实时路由发送控制，CC46 和 CC47 在从关到开时生效。一次叠录可跨轨道和节奏型。若后续编辑涉及同一步，系统会保留编辑并跳过撤销。录制步以 `"pedal":[{"fraction":128,"down":true}]` 保存踏板事件。循环入口恢复踏板状态，停止时释放。外部时钟中断十二个脉冲间隔（至少 250 ms）后，编排器停止并释放持续音。实时输入仍可演奏，发送 Start 或 Continue 可恢复。
+
+```sh
+synth --export-song song.json performance.wav --sample-rate 384000 --repeats 2
+synth --export-song song.json mix.wav --effects-graph effects.json
+```
+
+ALSA機器を開かずにステレオPCM32 WAVを書き出します。既定は48 kHz、ソング全体を1回です。ソングがない場合はパターン0を使います。外部クロック用の曲もファイル内のテンポとスウィングを使用します。出力は指定回数の終端までで、既存の出力ファイルは保護します。
+
+Export writes a stereo PCM32 WAV without opening an ALSA device. The defaults are 48 kHz and one pass through the arrangement, or pattern zero when there is no song. External-clock songs use their stored tempo and swing. The file ends at the requested pass boundary. Choose a new output filename.
+
+离线导出无需打开 ALSA 设备，输出立体声 PCM32 WAV。默认 48 kHz，完整播放编排一次，无歌曲编排时使用节奏型 0。外部时钟歌曲按文件中的速度和摇摆值导出。文件在指定的重复次数结束时截止，请使用新的输出文件名。

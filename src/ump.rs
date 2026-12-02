@@ -117,6 +117,10 @@ fn decode_midi1(status: u8, first: u8, second: u8) -> Option<Message> {
             note: first,
             velocity: second,
         }),
+        0xa => Some(Message::PolyPressure {
+            note: first,
+            value: crate::midi::ControlValue::Midi1(second),
+        }),
         0xb => Some(Message::ControlChange {
             number: first,
             value: second,
@@ -160,6 +164,11 @@ fn decode_midi2(status: u8, first: u8, options: u8, word: u32) -> Option<Message
             };
             Some(Message::Midi2ProgramChange { bank, program })
         }
+        0xa if first <= 127 => Some(Message::PolyPressure {
+            note: first,
+            value: crate::midi::ControlValue::Midi2(word),
+        }),
+        0xd => Some(Message::Midi2ChannelPressure(word)),
         0xe => Some(Message::Midi2PitchBend(word)),
         _ => None,
     }

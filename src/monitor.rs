@@ -649,6 +649,15 @@ pub struct Status {
     pub mix_scenes: Option<MixSceneStatus>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub groovebox_playback: Option<PlaybackStatus>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub groovebox_save: Option<SongSaveStatus>,
+}
+
+#[derive(Clone, Copy, Serialize)]
+pub struct SongSaveStatus {
+    pub state: &'static str,
+    pub unsaved_changes: bool,
+    pub error: Option<&'static str>,
 }
 
 #[derive(Clone, Copy, Serialize)]
@@ -673,6 +682,9 @@ pub struct TrackMixStatus {
 
 #[derive(Clone, Copy, Serialize)]
 pub struct MpeStatus {
+    pub zone: raspberry_pi_synth::midi::MpeZone,
+    pub active_members: u8,
+    pub available_members: u8,
     pub capacity: u8,
     pub manager_bend_semitones: u8,
     pub member_bend_semitones: u8,
@@ -681,6 +693,9 @@ pub struct MpeStatus {
 
 #[derive(Clone, Copy, Default, Serialize)]
 pub struct RouteStatus {
+    pub output_pair: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stream_missing_voice_frames: Option<u64>,
     pub instrument: InstrumentKind,
     pub mpe_lower_members: u8,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -694,6 +709,8 @@ pub struct RouteStatus {
     pub effects: Option<EffectStatus>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub track_mix: Option<TrackMixStatus>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recording_capacity_rejections: Option<u64>,
 }
 
 #[derive(Serialize)]
@@ -1101,6 +1118,7 @@ mod tests {
             pcm_format: None,
             mix_scenes: None,
             groovebox_playback: None,
+            groovebox_save: None,
         };
         let start = Instant::now();
         publisher.publish(start - Duration::from_secs(4), |_| {

@@ -1,6 +1,6 @@
 //! In-memory edit history with fixed storage allocated before playback.
 
-use super::RecordedStep;
+use super::{RecordedPattern, RecordedStep};
 use std::collections::VecDeque;
 
 const LIMIT: usize = 16;
@@ -59,8 +59,8 @@ impl History {
         }
     }
 
-    pub fn record(&mut self, edit: Edit, source: &[RecordedStep]) {
-        let Some(last) = source.iter().rposition(|step| step.len != 0) else {
+    pub fn record(&mut self, edit: Edit, source: &RecordedPattern) {
+        let Some(last) = source.iter().rposition(|step| !step.is_empty()) else {
             return;
         };
         while let Some(entry) = self.redo.pop_back() {
@@ -73,7 +73,9 @@ impl History {
         let slot = self.used.trailing_ones() as usize;
         self.used |= 1 << slot;
         let len = last + 1;
-        self.data[slot][..len].copy_from_slice(&source[..len]);
+        for (dest, step) in self.data[slot][..len].iter_mut().zip(source.iter()) {
+            *dest = *step;
+        }
         self.undo.push_back(Entry { edit, slot, len });
     }
 

@@ -152,8 +152,51 @@ impl Clip {
     }
 
     pub(super) fn read_wav_limited(path: &Path, limit: usize) -> io::Result<Self> {
+        Self::decode_wav(hound::WavReader::open(path).map_err(wav_error)?, limit)
+    }
+
+    pub(super) fn load_bank_clip(path: &Path, limit: usize) -> io::Result<Self> {
+        use std::process::{Command, Stdio};
+        if !path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("flac"))
+        {
+            return Self::read_wav_limited(path, limit);
+        }
+        // Decode during bank preparation. Read the PCM stream directly so a
+        // compressed file cannot bypass the existing decoded-frame budget.
+        let mut child = Command::new("flac")
+            .args([
+                "--decode",
+                "--stdout",
+                "--silent",
+                "--force-legacy-wave-format",
+                "--",
+            ])
+            .arg(path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .spawn()
+            .map_err(|error| {
+                io::Error::new(error.kind(), format!("cannot start FLAC decoder: {error}"))
+            })?;
+        let input = io::BufReader::new(child.stdout.take().expect("piped decoder output"));
+        let decoded = hound::WavReader::new(input)
+            .map_err(wav_error)
+            .and_then(|reader| Self::decode_wav(reader, limit));
+        if decoded.is_err() {
+            let _ = child.kill();
+        }
+        let status = child.wait()?;
+        let clip = decoded?;
+        if !status.success() {
+            return Err(invalid("FLAC decoder failed"));
+        }
+        Ok(clip)
+    }
+
+    fn decode_wav<R: io::Read>(mut reader: hound::WavReader<R>, limit: usize) -> io::Result<Self> {
         use hound::SampleFormat;
-        let mut reader = hound::WavReader::open(path).map_err(wav_error)?;
         let spec = reader.spec();
         if !matches!(spec.channels, 1 | 2) || !(1..=384_000).contains(&spec.sample_rate) {
             return Err(invalid("expected mono or stereo WAV at up to 384 kHz"));
