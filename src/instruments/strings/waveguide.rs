@@ -13,6 +13,51 @@ impl Reflection {
     }
 }
 
+// A lossy bridge termination and a history-dependent rosin contact.
+struct ViolinBow {
+    bridge_pole: f32,
+    bridge_delay: f32,
+    bridge_memory: f32,
+    slip_pole: f32,
+    slip_history: f32,
+}
+
+impl ViolinBow {
+    const BRIDGE_LOAD: f32 = 0.18;
+
+    fn new(rate: f32) -> Self {
+        let bridge_pole = super::smoothing(rate, 0.000050);
+        Self {
+            bridge_pole,
+            bridge_delay: Self::BRIDGE_LOAD * (1.0 - bridge_pole) / bridge_pole,
+            bridge_memory: 0.0,
+            slip_pole: super::smoothing(rate, 0.00070),
+            slip_history: 0.0,
+        }
+    }
+
+    fn reflect(&mut self, wave: f32) -> f32 {
+        self.bridge_memory += self.bridge_pole * (wave - self.bridge_memory);
+        // Both terms are passive reflections. The pole models losses into the bridge/body.
+        wave + Self::BRIDGE_LOAD * (self.bridge_memory - wave)
+    }
+
+    fn friction(&mut self, mismatch: f32, breakaway: f32, stuck: &mut bool) -> f32 {
+        let speed = mismatch.abs();
+        let heating = if *stuck { 0.0 } else { (speed * 3.0).min(1.0) };
+        self.slip_history += self.slip_pole * (heating - self.slip_history);
+        let traction = breakaway * (1.0 - 0.34 * self.slip_history);
+        let threshold = if *stuck { traction } else { 0.62 * traction };
+        *stuck = speed <= threshold;
+        if *stuck {
+            mismatch
+        } else {
+            let dynamic = (0.24 + 0.58 / (1.0 + 7.0 * speed)) * traction;
+            mismatch.signum() * dynamic.min(speed)
+        }
+    }
+}
+
 pub(super) struct Waveguide {
     to_bridge: Box<[f32]>,
     to_finger: Box<[f32]>,
@@ -24,11 +69,12 @@ pub(super) struct Waveguide {
     bridge_dc: f32,
     radiation: f32,
     stuck: bool,
+    violin: Option<ViolinBow>,
     pub(super) active: bool,
 }
 
 impl Waveguide {
-    pub(super) fn new(length: usize) -> Self {
+    pub(super) fn new(length: usize, violin_rate: Option<f32>) -> Self {
         debug_assert!(length.is_power_of_two());
         Self {
             to_bridge: vec![0.0; length].into_boxed_slice(),
@@ -41,6 +87,7 @@ impl Waveguide {
             bridge_dc: 0.0,
             radiation: 0.0,
             stuck: false,
+            violin: violin_rate.map(ViolinBow::new),
             active: false,
         }
     }
@@ -53,6 +100,10 @@ impl Waveguide {
         self.bridge_dc = 0.0;
         self.radiation = 0.0;
         self.stuck = false;
+        if let Some(violin) = &mut self.violin {
+            violin.bridge_memory = 0.0;
+            violin.slip_history = 0.0;
+        }
         self.active = active;
     }
 
@@ -90,31 +141,39 @@ impl Waveguide {
         // The two round-trip delays add up to one period. Compensate the
         // low-frequency delay of the two reflection filters.
         let loss = 0.39 - 0.27 * brightness;
-        let length = period - 2.0 * loss;
+        let bridge_load_delay = self.violin.as_ref().map_or(0.0, |bow| bow.bridge_delay);
+        let length = period - 2.0 * loss - bridge_load_delay;
         let minimum = (length * 0.35).clamp(1.0, 2.0);
         let bridge_delay = (length * contact).clamp(minimum, length - minimum);
         let finger_delay = length - bridge_delay;
-        let from_bridge = self
+        let mut from_bridge = self
             .bridge
             .apply(self.read(&self.to_bridge, bridge_delay), loss);
         let from_finger = self
             .finger
             .apply(self.read(&self.to_finger, finger_delay), loss);
+        if let Some(violin) = &mut self.violin {
+            from_bridge = violin.reflect(from_bridge);
+        }
         let mismatch = bow_velocity - (from_bridge + from_finger);
 
         // In the sticking region the bow cancels the mismatch. Sliding uses a
         // lower velocity-dependent transfer and a smaller recapture threshold.
         let breakaway = (0.55 * pressure) * (0.5 + 3.5 * contact);
-        let threshold = if self.stuck {
-            breakaway
+        let transfer = if let Some(violin) = &mut self.violin {
+            violin.friction(mismatch, 1.15 * breakaway, &mut self.stuck)
         } else {
-            0.72 * breakaway
-        };
-        self.stuck = mismatch.abs() <= threshold;
-        let transfer = if self.stuck {
-            mismatch
-        } else {
-            mismatch.signum() * (0.72 * breakaway) / (1.0 + 2.2 * mismatch.abs())
+            let threshold = if self.stuck {
+                breakaway
+            } else {
+                0.72 * breakaway
+            };
+            self.stuck = mismatch.abs() <= threshold;
+            if self.stuck {
+                mismatch
+            } else {
+                mismatch.signum() * (0.72 * breakaway) / (1.0 + 2.2 * mismatch.abs())
+            }
         };
 
         let toward_bridge = from_finger + transfer;

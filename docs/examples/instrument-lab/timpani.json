@@ -1,0 +1,22 @@
+{
+  "schema_version": 1,
+  "metadata": {"instrument": "timpani", "sounding_note": 48, "articulation": "single strike", "dynamics": "mf"},
+  "analysis": {
+    "attack": {"start_ms": 100, "end_ms": 160},
+    "sustain": {"start_ms": 122, "end_ms": 250},
+    "decay": {"start_ms": 145, "end_ms": 945},
+    "partial_ratios": [0.65, 1, 1.5, 2, 2.48, 2.98, 3.53, 4.08],
+    "measure_pitch": false
+  },
+  "render": {
+    "profile": "builtin_v1",
+    "revision": "current-baseline",
+    "sample_rate": 48000,
+    "duration_ms": 1000,
+    "events": [
+      {"at_ms": 0, "message": {"type": "cc", "number": 75, "value": 60}},
+      {"at_ms": 100, "message": {"type": "note_on", "note": 48, "velocity": 78}},
+      {"at_ms": 620, "message": {"type": "note_off", "note": 48}}
+    ]
+  }
+}

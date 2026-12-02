@@ -2,6 +2,10 @@
 
 use crate::{audio::StereoFrame, ramp::Ramp};
 
+mod excitation;
+use excitation::Mouth;
+
+use super::ModelRevision;
 use super::brass::{Brass, SLIDE_EXTENSION, VALVE_EXTENSIONS};
 use super::woodwinds::Woodwind;
 
@@ -26,6 +30,8 @@ enum Exciter {
     Jet,
     Reed,
     Lip,
+    ClarinetReed,
+    TrumpetLip,
 }
 
 struct Bore {
@@ -74,6 +80,7 @@ struct NoteBore {
     vent_radiation: f64,
     drive: f64,
     lip_tuning: f64,
+    register_opening: f64,
 }
 
 struct Voice {
@@ -89,6 +96,8 @@ struct Voice {
     drive: Ramp,
     lip_tuning: Ramp,
     lip_state: [f32; 2],
+    mouth: Mouth,
+    register_opening: Ramp,
     velocity: Ramp,
     tongue: Ramp,
     envelope: Ramp,
@@ -116,6 +125,8 @@ impl Voice {
             drive: Ramp::new(1.0),
             lip_tuning: Ramp::new(0.0),
             lip_state: [0.0; 2],
+            mouth: Mouth::default(),
+            register_opening: Ramp::new(0.0),
             velocity: Ramp::new(0.0),
             tongue: Ramp::new(0.0),
             envelope: Ramp::new(0.0),
@@ -154,6 +165,8 @@ impl Voice {
         self.drive = Ramp::new(bore.drive);
         self.lip_tuning = Ramp::new(bore.lip_tuning);
         self.lip_state = [0.0; 2];
+        self.mouth = Mouth::default();
+        self.register_opening = Ramp::new(bore.register_opening);
         self.velocity = Ramp::new(velocity);
         self.tongue = Ramp::new(0.0);
         self.key_down = true;
@@ -169,6 +182,7 @@ impl Voice {
         self.vent_radiation.set(bore.vent_radiation, frames);
         self.drive.set(bore.drive, frames);
         self.lip_tuning.set(bore.lip_tuning, frames);
+        self.register_opening.set(bore.register_opening, frames);
         self.velocity.set(velocity, frames);
     }
 
@@ -208,7 +222,14 @@ impl Voice {
         let reflected = self.delay(period) * bore.polarity;
         self.filtered += (reflected - self.filtered) / inverse_loss as f32;
         self.loop_dc += frame.dc_loss * (self.filtered - self.loop_dc);
-        let reflected = self.filtered - self.loop_dc;
+        let mut reflected = self.filtered - self.loop_dc;
+        if matches!(bore.exciter, Exciter::ClarinetReed) {
+            reflected = self.mouth.register(
+                reflected,
+                self.register_opening.tick() as f32,
+                frame.register_loss,
+            );
+        }
         let pressure = envelope * (0.25 + self.velocity.tick() as f32 * 0.75) * frame.pressure;
         // The nonlinear return clamps the bore energy. The jet is rounded,
         // reeds close asymmetrically, and lips use a brighter pressure curve.
@@ -218,6 +239,18 @@ impl Voice {
         let excitation = match bore.exciter {
             Exciter::Jet => coupled / (1.0 + coupled.powi(2)),
             Exciter::Reed => coupled / (1.0 + (coupled + frame.reed_bias).abs()),
+            Exciter::ClarinetReed => {
+                self.mouth
+                    .clarinet(pressure, reflected, coupled, frame.mouth_tuning)
+            }
+            Exciter::TrumpetLip => self.mouth.trumpet(
+                pressure,
+                reflected,
+                coupled,
+                self.lip_tuning.tick() as f32 * frame.lip_scale,
+                frame.lip_damping,
+                frame.mouth_tuning,
+            ),
             Exciter::Lip => {
                 // The pressure difference drives a damped lip resonator. Its
                 // displacement modulates the opening into the bore.
@@ -255,6 +288,8 @@ impl Voice {
 }
 
 struct WindFrame {
+    mouth_tuning: f32,
+    register_loss: f32,
     period_scale: f64,
     lip_scale: f32,
     lip_damping: f32,
@@ -269,6 +304,9 @@ struct WindFrame {
 pub struct WindEngine {
     bore: Bore,
     brass: Option<Brass>,
+    mouth_tuning: f32,
+    register_loss: f32,
+    lip_tension: Ramp,
     range: std::ops::RangeInclusive<u8>,
     reed_bias: f32,
     valves: [bool; 3],
@@ -295,11 +333,34 @@ pub struct WindEngine {
 
 impl WindEngine {
     pub fn new(rate: u32, model: WindModel) -> Option<Self> {
+        Self::with_revision(rate, model, ModelRevision::default())
+    }
+
+    pub(super) fn with_revision(
+        rate: u32,
+        model: WindModel,
+        revision: ModelRevision,
+    ) -> Option<Self> {
         if !(44_100..=384_000).contains(&rate) {
             return None;
         }
-        let bore = model.bore();
+        let mut bore = model.bore();
         let rate_hz = f64::from(rate);
+        let mut resonance_hz = 0.0;
+        if revision == ModelRevision::BuiltinV2 {
+            match model {
+                WindModel::Clarinet => {
+                    bore.exciter = Exciter::ClarinetReed;
+                    resonance_hz = 1850.0;
+                }
+                WindModel::Trumpet => {
+                    bore.exciter = Exciter::TrumpetLip;
+                    resonance_hz = 820.0;
+                }
+                _ => {}
+            }
+        }
+        let clarinet = matches!(bore.exciter, Exciter::ClarinetReed);
         let woodwind = Woodwind::new(model);
         let brass = Brass::new(model);
         let (low, high, tongue_ms, legato_ms) = match (woodwind, brass) {
@@ -319,7 +380,13 @@ impl WindEngine {
         };
         let notes: [NoteBore; 128] = std::array::from_fn(|note| {
             let frequency = 440.0 * 2_f64.powf((note as f64 - 69.0) / 12.0);
-            let fingering = woodwind.map(|profile| profile.fingering(note as u8));
+            let fingering = woodwind.map(|profile| {
+                if clarinet {
+                    profile.clarinet_fingering(note as u8)
+                } else {
+                    profile.fingering(note as u8)
+                }
+            });
             if let Some(profile) = brass {
                 let register = profile.register(note as u8);
                 let lip_frequency = (frequency * profile.lip_ratio).min(rate_hz * 0.2);
@@ -334,11 +401,23 @@ impl WindEngine {
                     vent_radiation: profile.bell_radiation * (0.60 + 0.80 * register),
                     drive: 1.12 - 0.22 * register,
                     lip_tuning: (std::f64::consts::PI * lip_frequency / rate_hz).tan(),
+                    register_opening: 0.0,
                 };
             }
             let loss = fingering.as_ref().map_or(1.0, |value| value.loss);
+            let reed_delay = if clarinet {
+                // Initial pitch compensation for the phase of the reed junction
+                // and the open vent. Scale with the sample rate, including during bends.
+                if note >= 69 {
+                    4e-6 + 0.0050 / frequency
+                } else {
+                    6e-6 + 0.0017 / frequency
+                }
+            } else {
+                0.0
+            };
             NoteBore {
-                period: rate_hz * bore.period / frequency,
+                period: rate_hz * bore.period / frequency + rate_hz * reed_delay,
                 inverse_loss: Self::coefficient(rate_hz, bore.cutoff * loss).recip(),
                 vent_position: fingering
                     .as_ref()
@@ -350,6 +429,16 @@ impl WindEngine {
                     .as_ref()
                     .map_or(1.0, |value| f64::from(value.drive)),
                 lip_tuning: 0.0,
+                register_opening: if clarinet {
+                    // Concert A4 starts the clarion register in the standard B-flat profile.
+                    match note {
+                        0..=68 => 0.0,
+                        69..=84 => 0.051,
+                        _ => 0.085,
+                    }
+                } else {
+                    0.0
+                },
             }
         });
         let max_period =
@@ -360,6 +449,9 @@ impl WindEngine {
                 Voice::new(capacity, 0x54ac_9761 ^ (i as u32 + 1) * 7919)
             }),
             brass,
+            mouth_tuning: (std::f64::consts::PI * resonance_hz / rate_hz).tan() as f32,
+            register_loss: Self::coefficient(rate_hz, 320.0) as f32,
+            lip_tension: Ramp::new(1.0),
             range: low..=high,
             reed_bias: woodwind.map_or(0.10, |profile| profile.reed_bias),
             valves: [false; 3],
@@ -426,6 +518,12 @@ impl WindEngine {
                 .filter_map(|(length, pressed)| pressed.then_some(length))
                 .sum();
             self.tube_length.set(1.0 + extension, self.smoothing);
+        }
+    }
+
+    pub fn set_lip_tension(&mut self, amount: f64) {
+        if matches!(self.bore.exciter, Exciter::TrumpetLip) && (0.0..=1.0).contains(&amount) {
+            self.lip_tension.set(0.83 + 0.34 * amount, self.smoothing);
         }
     }
 
@@ -553,6 +651,7 @@ impl WindEngine {
             self.pressure.advance(frames.len());
             self.tone.advance(frames.len());
             self.tube_length.advance(frames.len());
+            self.lip_tension.advance(frames.len());
             frames.fill([0.0; 2]);
             return;
         }
@@ -562,9 +661,11 @@ impl WindEngine {
         for frame in frames {
             let period_scale = self.tube_length.tick() / self.pitch.tick();
             let control = WindFrame {
+                mouth_tuning: self.mouth_tuning,
+                register_loss: self.register_loss,
                 period_scale,
                 lip_scale: if self.brass.is_some() {
-                    period_scale.recip() as f32
+                    (period_scale.recip() * self.lip_tension.tick()) as f32
                 } else {
                     1.0
                 },

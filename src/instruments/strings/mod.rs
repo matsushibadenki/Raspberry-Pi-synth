@@ -1,7 +1,8 @@
 //! A sample-free string section with independent tuning and vibrato per desk.
 use std::f32::consts::TAU;
 
-use crate::ramp::Ramp;
+use super::ModelRevision;
+use crate::{midi::ControlValue, ramp::Ramp};
 
 mod body;
 mod profile;
@@ -423,6 +424,7 @@ pub struct StringsDSP {
     waveguides: Box<[Waveguide]>,
     profile: Profile,
     waveguide_enabled: bool,
+    violin_bow: bool,
     rate: f32,
     sustain: bool,
     legato: bool,
@@ -451,22 +453,26 @@ pub struct StringsDSP {
 }
 
 impl StringsDSP {
-    pub(super) fn new(rate: f64, model: StringModel) -> Self {
+    pub(super) fn new(rate: f64, model: StringModel, revision: ModelRevision) -> Self {
         let rate = if rate.is_finite() {
             rate.clamp(44_100.0, 384_000.0) as f32
         } else {
             44_100.0
         };
         let profile = model.profile();
+        let violin_bow = model == StringModel::Violin && revision == ModelRevision::BuiltinV2;
         let voices = if profile.body.is_some() { 8 } else { VOICES };
         Self {
             voices: vec![Voice::SILENT; voices].into_boxed_slice(),
             waveguides: {
                 let minimum_pitch = note_frequency(profile.low) * 430.0 / 440.0 * 0.885;
                 let length = ((rate / minimum_pitch).ceil() as usize + 2).next_power_of_two();
-                (0..voices).map(|_| Waveguide::new(length)).collect()
+                (0..voices)
+                    .map(|_| Waveguide::new(length, violin_bow.then_some(rate)))
+                    .collect()
             },
             waveguide_enabled: true,
+            violin_bow,
             rate,
             sustain: false,
             legato: false,
@@ -660,6 +666,30 @@ impl StringsDSP {
 
     pub(super) fn set_expression(&mut self, amount: f32) {
         self.expression_target = amount;
+    }
+
+    pub(super) fn set_bow(&mut self, number: u8, value: ControlValue) {
+        if self.violin_bow {
+            match number {
+                2 => self.performance_targets[4] = value.unit() as f32,
+                4 => self.bow_target = value.unit() as f32,
+                5 => self.performance_targets[10] = value.bipolar() as f32,
+                _ => {}
+            }
+        }
+    }
+
+    pub(super) fn reset_bow(&mut self) {
+        if self.violin_bow {
+            self.bow_target = self.profile.bow_position;
+            self.performance_targets[4] = PERFORMANCE_DEFAULTS[4];
+            self.performance_targets[10] = PERFORMANCE_DEFAULTS[10];
+        }
+    }
+
+    pub(super) fn disable_room(&mut self) {
+        self.reverb = 0.0;
+        self.reverb_target = 0.0;
     }
 
     pub(super) fn render_frame(&mut self) -> [f32; 2] {

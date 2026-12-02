@@ -2,6 +2,11 @@
 
 use crate::{audio::StereoFrame, ramp::Ramp};
 
+mod timpani;
+use timpani::{Head, Pulse};
+
+use super::ModelRevision;
+
 const VOICES: usize = 8;
 const MODES: usize = 8;
 
@@ -146,6 +151,7 @@ struct Voice {
     remaining: u32,
     last: f64,
     tail: Option<Ramp>,
+    pulse: Option<Pulse>,
     choke: Option<Ramp>,
     roll: Option<Roll>,
     noise_level: f64,
@@ -206,27 +212,32 @@ impl Articulation {
         note: &NoteModes,
         profile: &Profile,
         noise: Option<&Noise>,
+        head: Option<&Head>,
         position: f64,
         velocity: f64,
     ) {
-        for (i, mode) in voice.modes[..voice.count].iter_mut().enumerate() {
-            let shape = profile.strike_shape[i];
-            let spatial = if shape == 0.0 {
-                1.0
-            } else {
-                let radial = 2.0 * position - 1.0;
-                let edge_loss = if profile.noise.is_none() {
-                    1.0 - 0.72 * position.powi(4)
-                } else {
+        if let Some(head) = head {
+            voice.pulse = Some(head.strike(note, position, velocity));
+        } else {
+            for (i, mode) in voice.modes[..voice.count].iter_mut().enumerate() {
+                let shape = profile.strike_shape[i];
+                let spatial = if shape == 0.0 {
                     1.0
+                } else {
+                    let radial = 2.0 * position - 1.0;
+                    let edge_loss = if profile.noise.is_none() {
+                        1.0 - 0.72 * position.powi(4)
+                    } else {
+                        1.0
+                    };
+                    (0.75 + shape * radial * 0.70) * edge_loss
                 };
-                (0.75 + shape * radial * 0.70) * edge_loss
-            };
-            let hardness = 1.0 - (i as f64 / MODES as f64) * (1.0 - velocity);
-            // Add an impulse to the running mode, preserving the previous strike.
-            mode.previous += note.modes[i].impulse * spatial * velocity * hardness;
+                let hardness = 1.0 - (i as f64 / MODES as f64) * (1.0 - velocity);
+                // Add an impulse to the running mode, preserving the previous strike.
+                mode.previous += note.modes[i].impulse * spatial * velocity * hardness;
+            }
         }
-        voice.remaining = note.duration;
+        voice.remaining = note.duration + voice.pulse.as_ref().map_or(0, |pulse| pulse.remaining);
         if let Some(noise) = noise {
             let attack = noise.profile.level * velocity * (0.45 + 0.55 * velocity);
             let residual = if voice.noise_remaining == 0 {
@@ -250,6 +261,7 @@ impl Articulation {
 
 /// A bounded voice pool of damped modal resonators with additive roll strikes.
 pub struct PercussionEngine {
+    timpani_head: Option<Head>,
     voices: [Voice; VOICES],
     profile: Profile,
     rate: f64,
@@ -263,11 +275,25 @@ pub struct PercussionEngine {
 
 impl PercussionEngine {
     pub fn new(rate: u32, model: PercussionModel) -> Option<Self> {
+        Self::with_revision(rate, model, ModelRevision::default())
+    }
+
+    pub(super) fn with_revision(
+        rate: u32,
+        model: PercussionModel,
+        revision: ModelRevision,
+    ) -> Option<Self> {
         if !(44_100..=384_000).contains(&rate) {
             return None;
         }
         let rate_hz = f64::from(rate);
-        let profile = model.profile();
+        let mut profile = model.profile();
+        let timpani_head = (model == PercussionModel::Timpani
+            && revision == ModelRevision::BuiltinV2)
+            .then(|| Head::new(rate_hz));
+        if timpani_head.is_some() {
+            profile.seconds = [0.19, 1.48, 1.08, 0.74, 0.54, 0.44, 0.33, 0.27];
+        }
         let decay = |seconds: f64| {
             let frames = (rate_hz * seconds).ceil() as u32;
             // Each mode falls by about 100 dB at its cutoff.
@@ -331,6 +357,7 @@ impl PercussionEngine {
         Some(Self {
             voices: std::array::from_fn(|_| Voice::default()),
             profile,
+            timpani_head,
             rate: rate_hz,
             notes,
             default_position: articulation.position,
@@ -339,6 +366,14 @@ impl PercussionEngine {
             sequence: 0,
             fade: rate.div_ceil(200),
         })
+    }
+
+    pub fn set_mallet_hardness(&mut self, amount: f64) {
+        if (0.0..=1.0).contains(&amount)
+            && let Some(head) = &mut self.timpani_head
+        {
+            head.hardness = amount;
+        }
     }
 
     pub fn set_strike_position(&mut self, amount: f64) {
@@ -383,6 +418,7 @@ impl PercussionEngine {
 
     pub fn reset_controllers(&mut self) {
         self.articulation.position = self.default_position;
+        self.set_mallet_hardness(0.5);
         self.set_roll(false);
         self.set_roll_speed(0.375);
         self.set_mute(false);
@@ -426,6 +462,7 @@ impl PercussionEngine {
             &coefficients,
             &self.profile,
             self.noise.as_ref(),
+            self.timpani_head.as_ref(),
             self.articulation.position,
             velocity,
         );
@@ -483,6 +520,7 @@ impl PercussionEngine {
                             &self.notes[note],
                             &self.profile,
                             self.noise.as_ref(),
+                            self.timpani_head.as_ref(),
                             position,
                             velocity,
                         );
@@ -500,6 +538,17 @@ impl PercussionEngine {
                 }
                 if voice.remaining > 0 {
                     voice.remaining -= 1;
+                    if let Some(pulse) = &mut voice.pulse {
+                        let force = pulse.tick();
+                        for (mode, impulse) in
+                            voice.modes[..voice.count].iter_mut().zip(pulse.force)
+                        {
+                            mode.previous += force * impulse;
+                        }
+                        if pulse.remaining == 0 {
+                            voice.pulse = None;
+                        }
+                    }
                     let modal = voice.modes[..voice.count].iter_mut().map(Mode::tick).sum();
                     let noise = self
                         .noise
@@ -511,6 +560,7 @@ impl PercussionEngine {
                     if gain == 0.0 || voice.remaining == 0 {
                         voice.last = 0.0;
                         voice.remaining = 0;
+                        voice.pulse = None;
                         voice.choke = None;
                     }
                 }

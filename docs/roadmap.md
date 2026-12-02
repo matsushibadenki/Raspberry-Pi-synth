@@ -2,9 +2,11 @@
 
 [日本語](#日本語) · [English](#english) · [简体中文](#简体中文)
 
+物理モデリング / Physical modeling / 物理建模 · [日本語](#物理モデリングの深化) · [English](#physical-modeling-refinement) · [简体中文](#物理建模深化)
+
 ## 日本語
 
-機能の実装は第90段階まで完了。追加したストリーミング、演奏用入出力、プレッシャーの設定は下表を参照。Pi 5 実機での測定と実録音による校正は保留。
+機能の実装は第92段階まで完了。追加したストリーミング、演奏用入出力、プレッシャーの設定は下表を参照。Pi 5 実機での測定と実録音による校正は保留。
 
 [設計レビューと今後の方針](architecture-review.md#日本語) · [Docker テスト手順](docker-testing.md)
 
@@ -58,7 +60,7 @@
 | ⭕️ [Pending] | 金管の実機検証 | Pi 5 の384 kHzで CPU 負荷、xrun、発音遅延を測定し、録音と比較する。 |
 | 🟢 [Done] | 44. 打楽器の共鳴と奏法 | ティンパニ、スネアドラム、バスドラム、シンバルに打点・打撃強度に応じた共鳴、ロール、ミュートを追加する。 [操作方法](instruments.md) |
 | ⭕️ [Pending] | 打楽器の実機検証 | Pi 5 の384 kHzでロール中の CPU 負荷、xrun、発音遅延を測定し、録音と比較する。 |
-| ⭕️ [Pending] | 楽器別の校正と奏法 | 弦の共鳴と奏法を実録で校正し、木管の運指と音色を校正し、金管の音色を校正し、打楽器の共鳴と減衰を録音と比較して校正する。 |
+| ⭕️ [Pending] | 楽器別の校正と奏法 | 弦の共鳴と奏法を実録で校正し、木管の運指と音色を校正し、金管の音色を校正し、打楽器の共鳴と減衰を録音と比較して校正する。 [物理モデリングの深化](#物理モデリングの深化) |
 | ⭕️ [Pending] | オーケストラ音源の実機検証 | Pi 5 の48／384 kHzで音程・音色・同時発音・xrun・MIDI遅延を測定する。 |
 | 🟢 [Done] | 45. サンプラーの再生・録音・編集 | 起動時の WAV 読み込み、キーとベロシティ割り当て、ループ、8音再生、ALSA 録音とカット編集を Rust ライブラリに追加する。 [操作方法](sampler.md) |
 | ⭕️ [Pending] | サンプラーの実機検証 | Pi 5 の384 kHzで同時発音、ループ、CPU負荷、xrun、録音入出力を確認する。 |
@@ -123,6 +125,45 @@
 | 🟢 [Done] | I²S DACと追加エフェクト | ALSAに登録されたI²S DACのペア数別形式照会と出力、左右連動コンプレッサーを実装。 [起動例](performance-io.md) |
 | ⭕️ [Pending] | 拡張機器の実機確認 | 実機入手後にI²S・分離出力、CV/Gateの電圧、センサー、RTP／BLE MIDI・OSC、MIDI 2.0機器間のプレッシャーとストリーミング中の欠落フレームを確認する。 |
 
+### 物理モデリングの深化
+
+第40〜44段階のモデルを基準に、第91段階で比較の仕組みを作り、第92段階で各楽器群から1種ずつ改良する。奏法の違いが出やすい発音直後、弱音、音のつなぎ目を先に詰める。各群で効果を確認できたモデルを他の楽器へ展開する。 [現在の楽器とMIDI操作](instruments.md)
+
+| 進捗 | 実装順 | 完了条件 |
+| --- | --- | --- |
+| 🟢 [Done] | 91. 音色と奏法の比較基盤 | 既存DSPをタイムスタンプ付きMIDIイベントで描画する `instrument-lab` を追加。版付き設定と固定シードを使い、ドライWAVと音程・起音・部分音のレベルと減衰を比較できる。先行4楽器の基準設定を同梱。 [使い方](instrument-lab.md) |
+| 🟢 [Done] | 92. 4楽器で改良を先行 | ヴァイオリンの摩擦と駒、クラリネットのリードとレジスター孔、トランペットの唇とマウスピース、ティンパニの打撃と膜を改良。同じMIDIフレーズで新旧を48／384 kHzで比較した。 [測定結果](instrument-lab.md#第92段階の比較--stage-92-comparison--第-92-阶段对比) |
+| 🟠 [Next] | 93. 楽器別プロファイルと奏法 | 下表のモデルを順次追加し、弦・管・膜などの係数を起動時に検証・準備する。音符内の連続操作は既存MIDI経路から渡し、対応するMPE／MIDI 2.0のノート単位のデータを活用する。現在のMIDI CCと音域を既定で保ち、弓返し、管のレジスター遷移、ロールで振動の状態を引き継ぐ。 |
+| 🔴 [Later] | 94. 384 kHz向けの処理量と空間表現 | ライブ用はモード数・反復回数・バッファ量に上限を設ける。重い膜・板や放射の計算はオフラインで行い、ライブでは低次元モデルとして利用する。制御レートの補間とDSPの内部レートを検討し、エイリアシング、遅延、音色差を比較する。物理モデルの放射・マイク位置・弦セクションの個体差はドライ音源の比較後に追加する。 |
+| 🔴 [Later] | 95. オーケストラの楽器追加 | ピッコロ、イングリッシュホルン、バスクラリネット、コントラファゴットに専用の管・音孔設定を作る。ハープの弦・響板・ペダル、マリンバとヴィブラフォンの音板・共鳴管、トライアングルとタムタムの金属共鳴を追加する。楽器ごとに音域、奏法、比較用フレーズをそろえる。 |
+| ⭕️ [Pending] | 実録音を使った校正 | 参照音源がそろったら、調整用と評価用のテイクを分ける。音域と強弱ごとに指標と許容範囲を決め、旧モデルとの測定値を比較し、音量をそろえた試聴で奏法の違いを確認する。 |
+| ⭕️ [Pending] | Pi 5での演奏性能 | 実機入手後、48／384 kHzで8音、連続CC、奏法切替を含む負荷をかけ、ブロック描画時間、MIDI破棄、xrun、CPU、温度、発音遅延を記録する。 [既存の比較手順](docker-testing.md#pi-5-benchmark) |
+
+| 楽器 | 物理モデルと奏法の改良案 | 比較する音や動作 |
+| --- | --- | --- |
+| ヴァイオリン | 弓圧・弓速・駒からの距離を独立させ、弓が弦に付着・滑走する摩擦と駒の機械応答を調整する。 | 弱音の発音、弓返し、駒寄りと指板寄りの倍音差 |
+| ヴィオラ | 独奏弦の共通モデルに弦別の損失と胴の放射を当てはめ、低音の立ち上がりと消音器を調整する。 | C線とA線の過渡、消音器の有無 |
+| チェロ | 駒と胴の結合を強化し、ウルフトーン周辺のうなり、弦移動、弦ごとのポルタメントとビブラートをモデル化する。 | 強弱別のうなりと音程変化、弦をまたぐレガート |
+| コントラバス | 太い弦の剛性・損失と胴の低域共鳴を推定し、ピチカートで指が弦を離す過程と開放弦の共鳴を加える。 | E線のピチカートと弓奏の立ち上がり、部分音の減衰 |
+| フルート | 息のジェットの伝搬時間、エッジでの励振、歌口の放射をモデル化し、息の速さと角度で息音やオーバーブローを変える。 | 弱音の息成分、オクターブ移行、替え指での音色差 |
+| クラリネット | 単簧の質量・剛性・閉鎖を管内圧と結合し、主運指とレジスター孔の音響を取り込む。 | 低音域から高音域への切替、弱音、強く吹いたときの倍音 |
+| オーボエ | 複簧の開口と流量、ステープルと円錐管の入力インピーダンスをモデル化する。 | 弱音の発音、同音連打、音域をまたぐ倍音・雑音の比率 |
+| ファゴット | ボーカルと折り返した管、長い音孔の損失を反映し、低音の発音と高音への切替を調整する。 | 低音のタンギング、高音レジスターへの移行、持続音の倍音 |
+| トランペット | 息圧と唇の張りを独立させ、マウスピースと管の共鳴に結合する。バルブの組合せ別に音程を校正する。 | 唇だけで倍音を移るリップスラー、弱音から強音への倍音変化 |
+| ホルン | 長い円錐管と密な共鳴を調整し、ベルに入れた手の位置による放射と反射の変化をモデル化する。 | 隣接する倍音間の移行、開放音とゲシュトップの音色差 |
+| トロンボーン | スライド位置から連続的に管長を変え、唇の張りによる音程操作を独立させる。 | 同じ倍音上のグリッサンドと、倍音をまたぐリップスラー |
+| チューバ | 大径の管とベルの低域放射、バルブ組合せの補正を取り込み、低音での発振に必要な息圧と振動の立ち上がりを調整する。 | ペダルトーンの弱音発音、強弱別の音程と倍音 |
+| ティンパニ | 膜・内部空気・釜を結合し、ペダルによる張力変化とマレットの接触時間を反映する。 | 発音中のペダル操作、打点ごとの部分音とロールの連続性 |
+| スネアドラム | 表裏の膜を胴内の空気で結合し、裏面と響き線の接触・離脱を近似する。 | 弱いゴーストノート、リムショット、響き線のオン・オフ |
+| バスドラム | ビーターの質量・硬さ、表裏の膜と内部空気、ミュート材をモデル化する。 | 開放打と押し付け打、低域の立ち上がりと余韻 |
+| シンバル | 金属板のモード形状を打点に結び付け、強打時にモード間へ広がるエネルギーと手による制振を近似する。 | ベル・弓部・縁の打音、強打後の余韻の膨らみとチョーク |
+| シロフォン | 音板の曲げモードと共鳴管の結合を調整し、マレットの硬さ・打点・接触時間を反映する。 | 軟硬マレットの倍音差と共鳴管の有無による部分音のレベルと減衰 |
+| グロッケンシュピール | 金属音板の部分音と支持点の損失を調整し、打具による過渡と手止めの減衰を加える。 | 異なる打具の打音、高次部分音の減衰と手止め |
+| ピアノ | 既存のハンマー・弦・響板の連成モデルを活かし、鍵盤・強弱別のハンマー接触、弦のうなり、半ペダル時のダンパー減衰を校正する。 | 弱音連打、二段減衰、半ペダルと共鳴弦 |
+| 弦セクション | 各奏者の発音・調弦・ビブラートの相関を調整し、席順と放射方向、ユニゾンとディヴィジの人数配分を反映する。 | 斉奏の輪郭、弱音での揺れ、ディヴィジでの広がり |
+
+設計の参照資料。 [弓弦の摩擦モデルと測定](https://www.repository.cam.ac.uk/items/872131e9-6e51-4d90-a5ee-dde02409ebe3) · [弓弦楽器の駒のアドミタンス測定](https://pubmed.ncbi.nlm.nih.gov/25480081/) · [フルートの運指別インピーダンス](https://www.phys.unsw.edu.au/music/flute/) · [リード木管のインピーダンス測定](https://pubs.aip.org/asa/jasa/article-abstract/56/4/1266/764057/Input-impedance-curves-for-the-reed-woodwind) · [トロンボーンの唇と圧力・流量の測定](https://doi.org/10.1121/10.0001466) · [膜・響き線・金属板の数値モデル](https://era.ed.ac.uk/items/12dc31fc-227c-4396-b8b9-777b1fb23806/full) · [音板と共鳴管の実測・モデル比較](https://doi.org/10.1016/j.jsv.2022.117528)
+
 ### 外部モニタリング
 
 - **接続** — 同一 LAN 上の PC から SSH ローカル転送で接続する。Pi の API は `127.0.0.1:8765` で待ち受ける。閲覧専用の非管理者 SSH アカウントを公開鍵認証に限定し、ホスト鍵を検証する。シェル、SFTP、その他の転送を無効にし、Pi の API へのローカル TCP 転送のみ許可する。別ネットワークからは、必要になった時点で VPN 経由の SSH を追加する。
@@ -134,7 +175,7 @@
 
 ## English
 
-Software stages 1–90 are implemented. The rows below also cover streaming, performance I/O and pressure control. Pi 5 measurements and calibration against acoustic recordings are deferred.
+Software stages 1–92 are implemented. The rows below also cover streaming, performance I/O and pressure control. Pi 5 measurements and calibration against acoustic recordings are deferred.
 
 [System design](design.en.md) · [Architecture review and priorities](architecture-review.md#english) · [Docker testing guide](docker-testing.md)
 
@@ -188,7 +229,7 @@ Software stages 1–90 are implemented. The rows below also cover streaming, per
 | ⭕️ [Pending] | Brass validation on hardware | Measure CPU load, xruns, and note latency at 384 kHz on Pi 5 and compare with recordings. |
 | 🟢 [Done] | 44. Percussion resonance and articulation | Add strike-dependent resonance, rolls, and muting for timpani, snare drum, bass drum, and cymbal. [Usage](instruments.md) |
 | ⭕️ [Pending] | Percussion validation on hardware | Measure CPU load, xruns, and note latency during rolls at 384 kHz on Pi 5 and compare with recordings. |
-| ⭕️ [Pending] | Instrument calibration and articulation | Calibrate solo-string resonances and articulations against recordings. Calibrate woodwind fingering and timbre, calibrate brass timbre, and calibrate percussion resonances and decays against recordings. |
+| ⭕️ [Pending] | Instrument calibration and articulation | Calibrate solo-string resonances and articulations against recordings. Calibrate woodwind fingering and timbre, calibrate brass timbre, and calibrate percussion resonances and decays against recordings. [Physical modeling refinement](#physical-modeling-refinement) |
 | ⭕️ [Pending] | Orchestral instruments on Pi 5 | Measure tuning, timbre, polyphony, xruns, and MIDI latency at 48 and 384 kHz. |
 | 🟢 [Done] | 45. Sampler playback, recording, and editing | Add startup WAV loading, key and velocity mapping, loops, eight-voice playback, ALSA capture, and clip editing. [Usage](sampler.md) |
 | ⭕️ [Pending] | Sampler validation on hardware | Check polyphony, loops, CPU load, xruns, and capture I/O on Pi 5 at 384 kHz. |
@@ -253,6 +294,45 @@ Software stages 1–90 are implemented. The rows below also cover streaming, per
 | 🟢 [Done] | I²S DAC and additional effects | Probe and play ALSA-registered I²S DACs at the selected channel count. Apply a stereo-linked compressor per route. [Usage](performance-io.md) |
 | ⭕️ [Pending] | Expansion hardware and interoperability | Verify I²S and discrete outputs, CV/Gate voltages, sensors, RTP/BLE MIDI and OSC performance, MIDI 2.0 pressure across devices, and missing stream frames on the Pi. |
 
+### Physical modeling refinement
+
+Use stages 40–44 as the baseline. Stage 91 builds a comparison workflow and stage 92 refines one instrument per family. Start with attacks, quiet notes and transitions, where articulation is most apparent. Apply the changes that prove useful to the other instruments in each family. [Current instruments and MIDI controls](instruments.md)
+
+| Status | Implementation order | Acceptance criteria |
+| --- | --- | --- |
+| 🟢 [Done] | 91. Timbre and articulation comparisons | Added `instrument-lab` for timed MIDI rendering through the existing DSP. Versioned settings and fixed seeds reproduce dry WAVs. Compare pitch, attack, partial levels and decay. Example cases cover four pilot instruments. [Usage](instrument-lab.md) |
+| 🟢 [Done] | 92. Four pilot instruments | Refined violin bow and bridge, clarinet reed and register vent, trumpet lip and mouthpiece, and timpani strike and head. Compared both revisions with identical MIDI phrases at 48 and 384 kHz. [Measurements](instrument-lab.md#第92段階の比較--stage-92-comparison--第-92-阶段对比) |
+| 🟠 [Next] | 93. Instrument profiles and articulations | Add the models below in order of priority. Validate and prepare string, bore and membrane coefficients at startup. Use the existing MIDI path for continuous gestures and supported MPE and MIDI 2.0 per-note data. Keep current MIDI CCs and ranges as defaults. Carry vibration state through bow reversals, register changes and rolls. |
+| 🔴 [Later] | 94. Processing budget and spatial sound at 384 kHz | Cap mode counts, solver iterations and buffer sizes for live use. Compute expensive membrane, plate and radiation models offline and use reduced-order models live. Compare control interpolation and internal DSP rates for aliasing, latency and timbre. Add radiation, microphone perspective and player variation in sections after comparing dry renders. |
+| 🔴 [Later] | 95. Extend orchestral coverage | Add dedicated bore and tone-hole profiles for piccolo, English horn, bass clarinet and contrabassoon. Model harp strings, soundboard and pedals, marimba and vibraphone bars and resonators, and triangle and tam-tam metal resonances. Define ranges, articulations and comparison phrases per instrument. |
+| ⭕️ [Pending] | Calibration with recordings | Split reference takes into fitting and evaluation sets when the material is available. Set metrics and tolerances by register and dynamics, compare measurements against the baseline and use level-matched listening to assess articulations. |
+| ⭕️ [Pending] | Pi 5 playback performance | With hardware available, run eight voices, continuous CC and articulation switches at 48 and 384 kHz. Record block render time, dropped MIDI events, xruns, CPU load, temperature and note latency. [Existing benchmark](docker-testing.md#pi-5-benchmark) |
+
+| Instrument | Modeling and articulation ideas | What to compare |
+| --- | --- | --- |
+| Violin | Separate bow force, speed and distance from the bridge. Refine stick–slip friction and the bridge response. | Quiet attacks, bow reversals and the change in harmonics when bowing near the bridge or fingerboard |
+| Viola | Fit string-specific losses and body radiation to the shared bowed-string model. Refine low-note attacks and add a mute. | C- and A-string transients, with and without the mute |
+| Cello | Refine bridge–body coupling, including beating near the wolf note, string crossings and per-string portamento and vibrato. | Beating and pitch variation by dynamic, and legato across strings |
+| Double bass | Fit stiffness and losses of thick strings and low body modes. Model finger release during pizzicato and sympathetic open-string vibration. | Pizzicato and bowed attacks on the E string, and partial decay |
+| Flute | Model jet travel time, edge excitation and embouchure radiation. Vary breath noise and overblowing with jet speed and angle. | Breath noise at low dynamics, octave transitions and timbre with alternate fingerings |
+| Clarinet | Couple single-reed mass, stiffness and closure to bore pressure. Model standard fingerings and the register vent. | Register breaks, quiet attacks and harmonic balance at high breath pressure |
+| Oboe | Model double-reed opening and flow, and input impedance of the staple and conical bore. | Quiet attacks, repeated notes and the ratio of harmonic to noisy energy across registers |
+| Bassoon | Account for the bocal, folded bore and losses in long tone-hole chimneys. Refine low attacks and upper register transitions. | Low-register tonguing, transitions into the upper register and steady harmonics |
+| Trumpet | Couple independent breath pressure and lip tension to the mouthpiece and bore resonances. Calibrate tuning for valve combinations. | Lip slurs, and harmonic changes from soft to loud |
+| Horn | Fit the long conical bore and closely spaced resonances. Model how hand position changes bell radiation and reflection. | Adjacent resonances and the difference between open and hand-stopped notes |
+| Trombone | Preserve continuous tube length across slide positions and model pitch adjustment from lip tension independently. | Glissando within one partial and lip slurs across partials |
+| Tuba | Model low-frequency radiation of the wide bore and bell and tune valve combinations. Refine breath pressure and attack in the low register. | Quiet pedal-tone onsets, pitch and harmonics across dynamics |
+| Timpani | Couple head, enclosed air and kettle. Model pedal-driven tension changes and mallet contact time. | Pedal glides during decay, partials by strike location and roll continuity |
+| Snare drum | Couple the two heads through the air cavity and approximate snare wires contacting and lifting off the lower head. | Ghost notes, rimshots and wires engaged versus disengaged |
+| Bass drum | Model beater mass and hardness, the coupled heads and air cavity, and damping materials. | Open and buried-beater strokes, with low-frequency attack and decay |
+| Cymbal | Tie plate mode shapes to strike locations. Approximate energy transfer between modes on hard hits and damping by hand. | Bell, bow and edge strikes, bloom after hard hits and chokes |
+| Xylophone | Fit bar bending modes and their coupling to resonators, with mallet hardness, impact position and contact time. | Partial levels and decay across mallets, with and without resonators |
+| Glockenspiel | Tune metal-bar partials and losses at their supports. Model mallet transients and damping by hand. | Transients with different mallets, decay of high partials and hand damping |
+| Piano | Use the coupled hammer, strings and soundboard already in the engine. Calibrate hammer contact, string beating and partial-pedal damping across keys and dynamics. | Quiet repeated notes, two-stage decay, half pedaling and sympathetic resonance |
+| String section | Model correlated attacks, tuning and vibrato among players, seating and radiation, and how players divide between unison and divisi. | Ensemble onset, low-dynamic variation and spatial spread in divisi |
+
+Research on excitation, resonances and acoustic measurements. [Bowed-string friction and measurements](https://www.repository.cam.ac.uk/items/872131e9-6e51-4d90-a5ee-dde02409ebe3) · [Bowed-string bridge admittance measurements](https://pubmed.ncbi.nlm.nih.gov/25480081/) · [Flute fingering and impedance](https://www.phys.unsw.edu.au/music/flute/) · [Reed woodwind impedance measurements](https://pubs.aip.org/asa/jasa/article-abstract/56/4/1266/764057/Input-impedance-curves-for-the-reed-woodwind) · [Measurements of trombone lips, pressure and flow](https://doi.org/10.1121/10.0001466) · [Numerical models of membranes, snare wires and plates](https://era.ed.ac.uk/items/12dc31fc-227c-4396-b8b9-777b1fb23806/full) · [Experimental validation of bar–resonator coupling](https://doi.org/10.1016/j.jsv.2022.117528)
+
 ### Remote monitoring
 
 - **Connection**. Connect from a PC on the same LAN via SSH local forwarding. The API listens on `127.0.0.1:8765` on the Pi. Use a dedicated non-admin SSH account with public-key authentication and verify the host key. Disable shell, SFTP, and other forwarding. Allow local TCP forwarding only to the API. Add SSH over a VPN if access from another network is needed.
@@ -264,7 +344,7 @@ Software stages 1–90 are implemented. The rows below also cover streaming, per
 
 ## 简体中文
 
-已实现第 1–90 阶段的软件功能。下表也列出流式采样、演奏输入输出及压力控制。Pi 5 实机测量及基于乐器实录的校准暂缓。
+已实现第 1–92 阶段的软件功能。下表也列出流式采样、演奏输入输出及压力控制。Pi 5 实机测量及基于乐器实录的校准暂缓。
 
 [系统设计](design.zh-CN.md) · [架构评审与开发方向](architecture-review.md#简体中文) · [Docker 测试指南](docker-testing.md)
 
@@ -318,7 +398,7 @@ Software stages 1–90 are implemented. The rows below also cover streaming, per
 | ⭕️ [Pending] | 铜管实机验证 | 在 Pi 5 上以 384 kHz 测量 CPU 负载、xrun 和起音延迟，并与实录对比。 |
 | 🟢 [Done] | 44. 打击乐共鸣与奏法 | 为定音鼓、小军鼓、大鼓及镲片加入随击打位置和力度变化的共鸣、滚奏与制音。 [使用说明](instruments.md) |
 | ⭕️ [Pending] | 打击乐实机验证 | 在 Pi 5 上以 384 kHz 测量滚奏时的 CPU 负载、xrun 和起音延迟，并与实录对比。 |
-| ⭕️ [Pending] | 乐器校准与奏法 | 参考实录校准独奏弦乐的共鸣与奏法，并校准木管指法与音色、校准铜管音色并参考实录校准打击乐共鸣与衰减。 |
+| ⭕️ [Pending] | 乐器校准与奏法 | 参考实录校准独奏弦乐的共鸣与奏法，并校准木管指法与音色、校准铜管音色并参考实录校准打击乐共鸣与衰减。 [物理建模深化](#物理建模深化) |
 | ⭕️ [Pending] | 在 Pi 5 上验证管弦乐音源 | 在 48 与 384 kHz 测量音准、音色、复音数、xrun 和 MIDI 延迟。 |
 | 🟢 [Done] | 45. 采样器播放、录音与编辑 | 加入 WAV 预载、键位与力度映射、循环、八复音、ALSA 录音与剪切编辑。 [使用说明](sampler.md) |
 | ⭕️ [Pending] | 采样器实机验证 | 在 Pi 5 上以 384 kHz 验证复音、循环、CPU 负载、xrun 和录音输入输出。 |
@@ -382,6 +462,45 @@ Software stages 1–90 are implemented. The rows below also cover streaming, per
 | 🟢 [Done] | MIDI 2.0 压力 | 基础与模拟音源支持平滑的 32 位复音按键压力及通道压力控制。 [音源](instruments.md) |
 | 🟢 [Done] | I²S DAC 与新增效果 | 按通道数查询并播放 ALSA 已注册的 I²S DAC，可按路由启用立体声联动压缩。 [示例](performance-io.md) |
 | ⭕️ [Pending] | 扩展设备与互操作实测 | 使用实机确认 I²S 和独立输出、CV/Gate 电压、传感器、RTP/BLE MIDI 与 OSC、跨设备 MIDI 2.0 压力及流式播放缺失帧。 |
+
+### 物理建模深化
+
+以第 40–44 阶段的模型为基准。第 91 阶段先建立对比流程，第 92 阶段为每个乐器类别选一种乐器先行改进。优先处理最能体现奏法差异的起音、弱奏和音间过渡，再把有效的改动推广到同类乐器。 [现有乐器与 MIDI 控制](instruments.md)
+
+| 进度 | 实现顺序 | 验收条件 |
+| --- | --- | --- |
+| 🟢 [Done] | 91. 音色与奏法对比 | 新增 `instrument-lab`，可通过现有 DSP 渲染带时间戳的 MIDI 序列。带版本的设置和固定种子可生成可复现的干声 WAV，支持对比音高、起音、分音电平和衰减，并提供四种先行乐器的案例。 [使用方法](instrument-lab.md) |
+| 🟢 [Done] | 92. 四种乐器先行 | 改进小提琴的弓弦摩擦和琴桥、单簧管簧片与泛音孔、小号唇振和号嘴、定音鼓打击与鼓膜。以相同 MIDI 乐句在 48 与 384 kHz 对比新旧模型。 [测量结果](instrument-lab.md#第92段階の比較--stage-92-comparison--第-92-阶段对比) |
+| 🟠 [Next] | 93. 乐器声学参数与奏法 | 按优先级加入下表模型，启动时验证并准备弦、管体和鼓膜系数。连续演奏动作沿用现有 MIDI 路径，并利用受支持的 MPE 和 MIDI 2.0 逐音符数据。默认沿用目前的 MIDI CC 和音域，换弓、换音区和滚奏时保留振动状态。 |
+| 🔴 [Later] | 94. 384 kHz 运算预算与空间音色 | 限制实时模式的模态数、迭代次数和缓冲区大小。鼓膜、金属板和辐射的重型计算放在离线阶段，实时采用降阶模型。比较控制插值和内部 DSP 采样率对混叠、延迟和音色的影响。完成干声对比后加入辐射、麦克风位置和乐手个体差异。 |
+| 🔴 [Later] | 95. 扩大管弦乐器覆盖 | 为短笛、英国管、低音单簧管和倍低音巴松建立专用管体和音孔参数。加入竖琴的琴弦、音板和踏板，马林巴与颤音琴的音板与共鸣管，以及三角铁和锣的金属共鸣。为每种乐器定义音域、奏法和对比乐句。 |
+| ⭕️ [Pending] | 使用实录校准 | 取得参考素材后，将录音划分为拟合和评估两组。按音区与力度设定指标和容差，对比新旧模型的测量值，并在音量匹配的条件下听辨奏法。 |
+| ⭕️ [Pending] | Pi 5 演奏性能 | 取得实机后，在 48 和 384 kHz 下使用八声部、连续 CC 和奏法切换，记录音频块渲染时间、MIDI 丢失事件、xrun、CPU、温度和起音延迟。 [现有测量流程](docker-testing.md#pi-5-benchmark) |
+
+| 乐器 | 物理模型与奏法的改进方案 | 对比的声音与动作 |
+| --- | --- | --- |
+| 小提琴 | 独立控制弓压、弓速和距琴桥位置，细化弓弦黏滑摩擦与琴桥响应。 | 弱起音、换弓，以及靠琴桥与靠指板演奏时的泛音变化 |
+| 中提琴 | 为共用弓弦模型拟合各弦损耗和琴体辐射，改进低音起音并加入弱音器。 | C 弦与 A 弦瞬态，使用弱音器前后 |
+| 大提琴 | 改进琴桥与琴体耦合，模拟狼音附近拍频、换弦、各弦的滑音与揉弦。 | 不同力度的拍频和音高变化，跨弦连奏 |
+| 低音提琴 | 拟合粗弦刚度、损耗与琴体低频共鸣，模拟拨弦时手指离弦及空弦共振。 | E 弦拨奏和弓奏的起音、分音衰减 |
+| 长笛 | 模拟气流传播时间、吹口边缘激励和辐射，用气流速度与角度改变气声和超吹。 | 弱奏气声、八度转换、替代指法引起的音色差 |
+| 单簧管 | 将单簧片的质量、刚度和闭合与管内压力耦合，模拟常规指法和泛音孔。 | 音区转换、弱起音和强吹时的泛音平衡 |
+| 双簧管 | 模拟双簧开口与流量，以及连接管和锥形管的输入阻抗。 | 弱起音、同音连奏、不同音区的谐波与噪声比例 |
+| 巴松管 | 考虑吹管、折叠管体及长音孔的损耗，调校低音起音与高音区转换。 | 低音吐音、向高音区过渡及持续音的泛音 |
+| 小号 | 将独立的气压和唇部张力与号嘴和管体共鸣耦合，校准各阀组合的音准。 | 唇部连奏，以及从弱到强时的泛音变化 |
+| 圆号 | 拟合长锥管的密集共鸣，模拟手在喇叭口内的位置对辐射和反射的影响。 | 相邻共鸣间的过渡、开放音与阻塞音的音色差 |
+| 长号 | 随滑管位置连续改变管长，独立建模唇部张力造成的音高变化。 | 同一分音上的滑音、跨分音的唇部连奏 |
+| 大号 | 模拟宽管与喇叭口的低频辐射，校准阀组合，改进低音起振时的气压和振动。 | 基音区的弱起音、不同力度下的音高和泛音 |
+| 定音鼓 | 耦合鼓膜、内部空气及鼓腔，模拟踏板张力变化和槌头接触时间。 | 衰减时的踏板滑音、各击点分音与滚奏连续性 |
+| 小军鼓 | 通过内部空气耦合两面鼓膜，近似响弦与下鼓膜的接触和离开。 | 弱装饰音、边击、响弦开关 |
+| 大鼓 | 模拟鼓槌质量和硬度、双层鼓膜与空气腔，以及制音材料。 | 开放击与压槌击、低频起音和余音 |
+| 镲片 | 将金属板模态形状与击点关联，近似重击时的模态间能量传递和手部制音。 | 镲帽、镲面、镲边的击音、重击后余音增强及掐镲 |
+| 木琴 | 拟合音板弯曲模态及与共鸣管的耦合，反映槌头硬度、击点和接触时间。 | 软硬槌的分音差异，以及有无共鸣管时的分音电平和衰减 |
+| 钟琴 | 调校金属音板的分音和支撑点损耗，模拟击槌瞬态与手部制音。 | 不同槌头的瞬态、高阶分音衰减和手部制音 |
+| 钢琴 | 沿用锤头、琴弦和音板耦合模型，按琴键和力度校准锤头接触、琴弦拍频和半踏板阻尼。 | 弱音连击、两阶段衰减、半踏板和共鸣弦 |
+| 弦乐组 | 模拟乐手之间的起音、调弦和揉弦相关性，加入座位、辐射方向及齐奏或分奏的人数分配。 | 齐奏的起音轮廓、弱奏时的波动、分奏的空间分布 |
+
+设计参考。 [弓弦摩擦及测量](https://www.repository.cam.ac.uk/items/872131e9-6e51-4d90-a5ee-dde02409ebe3) · [弓弦乐器琴桥导纳测量](https://pubmed.ncbi.nlm.nih.gov/25480081/) · [长笛指法与阻抗](https://www.phys.unsw.edu.au/music/flute/) · [簧片木管阻抗测量](https://pubs.aip.org/asa/jasa/article-abstract/56/4/1266/764057/Input-impedance-curves-for-the-reed-woodwind) · [长号唇振、压力和流量测量](https://doi.org/10.1121/10.0001466) · [鼓膜、响弦和金属板数值模型](https://era.ed.ac.uk/items/12dc31fc-227c-4396-b8b9-777b1fb23806/full) · [音板和共鸣管耦合的实验验证](https://doi.org/10.1016/j.jsv.2022.117528)
 
 ### 远程监控
 

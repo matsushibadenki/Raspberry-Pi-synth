@@ -316,6 +316,14 @@ Enable CC65 before holding a key to roll with alternating strike positions and f
 
 [Fletcher, The nonlinear physics of musical instruments](https://www.phys.unsw.edu.au/music/people/publications/Fletcher1999a.pdf) · [Yamaha Timpani](https://www.yamaha.com/en/musical_instrument_guide/timpani/play/play003.html)
 
+## 第92段階の操作 / Stage 92 controls / 第 92 阶段控制
+
+- ヴァイオリン / Violin / 小提琴 — CC2 弓圧 / Bow pressure / 弓压 · CC4 弓の位置 / Bow position / 运弓位置 · CC5 弓速と方向 / Signed bow speed / 弓速与方向
+- トランペット / Trumpet / 小号 — CC5 唇の張り / Lip tension / 唇部张力
+- ティンパニ / Timpani / 定音鼓 — CC4 マレットの硬さ / Mallet hardness / 槌头硬度
+
+[新旧モデルと比較結果 / Model revisions and measurements / 新旧模型与测量结果](instrument-lab.md#第92段階の比較--stage-92-comparison--第-92-阶段对比)
+
 ## MIDI pressure / MIDIプレッシャー / MIDI 压力
 
 The basic and analog engines smooth MIDI 2.0 polyphonic key pressure per key and channel pressure per route, using the full 32-bit value for gain. MIDI 1.0 key pressure uses the same key mapping. An MPE member channel keeps its existing pressure control.

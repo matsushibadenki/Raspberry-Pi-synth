@@ -90,6 +90,21 @@ impl Woodwind {
         })
     }
 
+    pub(super) fn clarinet_fingering(self, note: u8) -> Fingering {
+        let tube_note = match note {
+            0..=68 => note,
+            69..=84 => note - 19, // A twelfth above its main fingering.
+            _ => (note - 24).min(68),
+        };
+        let mut fingering = self.fingering(tube_note);
+        if note >= 69 {
+            fingering.loss *= 1.12;
+            fingering.vent_radiation += 0.075;
+            fingering.drive *= 1.06;
+        }
+        fingering
+    }
+
     pub(super) fn fingering(self, note: u8) -> Fingering {
         let register =
             usize::from(note >= self.registers[0]) + usize::from(note >= self.registers[1]);

@@ -63,6 +63,8 @@ synth --export-song song.json mix.wav --sample-rate 384000 --repeats 2
 
 The Linux binary writes stereo PCM32 without opening a MIDI or PCM device. Use `--effects-graph effects.json` to include a patch graph. [Recording and export controls](docs/groovebox.md)
 
+Compare physical-model articulations using the hardware-independent `instrument-lab` CLI. It renders dry WAVs from timed MIDI events and measures pitch, attack and partial decay. [Instrument comparison guide](docs/instrument-lab.md)
+
 ## Raspberry Pi validation
 
 Use the Pi comparison script for eight-note runs at 48 and 384 kHz. Pass `--sample-bank` to use a sampler bank and optionally `--effects-graph` to include effects. The CSV records MIDI loss counters, peak block render time and the negotiated PCM period alongside xruns, CPU and temperature. [Benchmark and metric definitions](docs/docker-testing.md#pi-5-benchmark)

@@ -68,6 +68,15 @@ impl InstrumentKind {
     }
 }
 
+/// Physical-model revisions. V1 is the original DSP kept for repeatable comparisons.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelRevision {
+    BuiltinV1,
+    #[default]
+    BuiltinV2,
+}
+
 enum EngineState {
     Piano(Box<Engine>),
     Spectral(Box<spectral::SpectralDSP>),
@@ -88,40 +97,44 @@ pub struct StereoInstrument {
 impl StereoInstrument {
     /// Creates an independent engine, with all render storage prepared here.
     pub fn new(kind: InstrumentKind, rate: u32) -> Option<Self> {
+        Self::with_revision(kind, rate, ModelRevision::default())
+    }
+
+    pub fn with_revision(kind: InstrumentKind, rate: u32, revision: ModelRevision) -> Option<Self> {
         if !(44_100..=384_000).contains(&rate) {
             return None;
         }
         let rate_hz = f64::from(rate);
-        let engine = match kind {
-            InstrumentKind::Piano => {
-                let mut engine = Engine::with_unison(rate_hz, Unison::Acoustic);
-                engine.gain = 0.013;
-                engine.set_hardness(0.45);
-                engine.room_amount = 0.3;
-                engine.knock = 0.8;
-                engine.body = 0.45;
-                EngineState::Piano(Box::new(engine))
-            }
-            InstrumentKind::Spectral => {
-                EngineState::Spectral(Box::new(spectral::SpectralDSP::new(rate_hz)))
-            }
-            InstrumentKind::Strings => EngineState::Strings(Box::new(strings::StringsDSP::new(
-                rate_hz,
-                StringModel::Section,
-            ))),
-            InstrumentKind::SoloString(model) => {
-                EngineState::Strings(Box::new(strings::StringsDSP::new(rate_hz, model)))
-            }
-            InstrumentKind::Wind(model) => {
-                EngineState::Wind(Box::new(WindEngine::new(rate, model)?))
-            }
-            InstrumentKind::Percussion(model) => {
-                EngineState::Percussion(Box::new(PercussionEngine::new(rate, model)?))
-            }
-            InstrumentKind::Basic | InstrumentKind::Analog | InstrumentKind::Sampler => {
-                return None;
-            }
-        };
+        let engine =
+            match kind {
+                InstrumentKind::Piano => {
+                    let mut engine = Engine::with_unison(rate_hz, Unison::Acoustic);
+                    engine.gain = 0.013;
+                    engine.set_hardness(0.45);
+                    engine.room_amount = 0.3;
+                    engine.knock = 0.8;
+                    engine.body = 0.45;
+                    EngineState::Piano(Box::new(engine))
+                }
+                InstrumentKind::Spectral => {
+                    EngineState::Spectral(Box::new(spectral::SpectralDSP::new(rate_hz)))
+                }
+                InstrumentKind::Strings => EngineState::Strings(Box::new(
+                    strings::StringsDSP::new(rate_hz, StringModel::Section, revision),
+                )),
+                InstrumentKind::SoloString(model) => EngineState::Strings(Box::new(
+                    strings::StringsDSP::new(rate_hz, model, revision),
+                )),
+                InstrumentKind::Wind(model) => {
+                    EngineState::Wind(Box::new(WindEngine::with_revision(rate, model, revision)?))
+                }
+                InstrumentKind::Percussion(model) => EngineState::Percussion(Box::new(
+                    PercussionEngine::with_revision(rate, model, revision)?,
+                )),
+                InstrumentKind::Basic | InstrumentKind::Analog | InstrumentKind::Sampler => {
+                    return None;
+                }
+            };
         Some(Self::with_engine(engine))
     }
 
@@ -213,6 +226,15 @@ impl StereoInstrument {
             EngineState::Wind(engine) => engine.reset(),
             EngineState::Percussion(engine) => engine.reset(),
             EngineState::Sampler(engine) => engine.reset(),
+        }
+    }
+
+    /// Removes room reflections while preserving the instrument's body and direct sound.
+    pub fn disable_room(&mut self) {
+        match &mut self.engine {
+            EngineState::Piano(engine) => engine.room_amount = 0.0,
+            EngineState::Strings(engine) => engine.disable_room(),
+            _ => {}
         }
     }
 
@@ -321,6 +343,10 @@ impl StereoInstrument {
                 engine.set_legato(false);
                 engine.set_tongue(0.65);
                 engine.reset_tube();
+                engine.set_lip_tension(0.5);
+            }
+            if let EngineState::Strings(engine) = &mut self.engine {
+                engine.reset_bow();
             }
             if let EngineState::Percussion(engine) = &mut self.engine {
                 engine.reset_controllers();
@@ -338,17 +364,20 @@ impl StereoInstrument {
             (14, EngineState::Wind(engine)) => engine.set_valve(1, value.is_on()),
             (15, EngineState::Wind(engine)) => engine.set_valve(2, value.is_on()),
             (4, EngineState::Wind(engine)) => engine.set_slide(value.unit()),
+            (5, EngineState::Wind(engine)) => engine.set_lip_tension(value.unit()),
             (68, EngineState::Wind(engine)) => engine.set_legato(value.is_on()),
             (73, EngineState::Wind(engine)) => engine.set_tongue(value.unit()),
             (74, EngineState::Wind(engine)) => engine.set_tone(value.unit()),
             (65, EngineState::Percussion(engine)) => engine.set_roll(value.is_on()),
             (69, EngineState::Percussion(engine)) => engine.set_mute(value.is_on()),
             (71, EngineState::Percussion(engine)) => engine.set_roll_speed(value.unit()),
+            (4, EngineState::Percussion(engine)) => engine.set_mallet_hardness(value.unit()),
             (75, EngineState::Percussion(engine)) => engine.set_strike_position(value.unit()),
             (67, _) => self.soft_pedal = value.is_on(),
             (1, EngineState::Spectral(engine)) => engine.set_motion(value.unit() as f32),
             (74, EngineState::Spectral(engine)) => engine.set_tilt(value.unit() as f32),
             (1, EngineState::Strings(engine)) => engine.set_expression(value.unit() as f32),
+            (2 | 4 | 5, EngineState::Strings(engine)) => engine.set_bow(number, value),
             (68, EngineState::Strings(engine)) => engine.set_legato(value.is_on()),
             (74, EngineState::Strings(engine)) => engine.set_brightness(value.unit() as f32),
             (80, EngineState::Strings(_)) => self.pizzicato = value.is_on(),
