@@ -1,0 +1,28 @@
+{
+  "schema_version": 1,
+  "metadata": {"instrument": "cello", "sounding_note": 48, "articulation": "arco, bow reversal and legato", "dynamics": "mf"},
+  "analysis": {
+    "attack": {"start_ms": 100, "end_ms": 400},
+    "sustain": {"start_ms": 670, "end_ms": 810},
+    "decay": {"start_ms": 820, "end_ms": 960}
+  },
+  "render": {
+    "profile": "builtin_v3",
+    "revision": "stage-93",
+    "sample_rate": 384000,
+    "duration_ms": 1000,
+    "events": [
+      {"at_ms": 0, "message": {"type": "cc", "number": 2, "value": 72}},
+      {"at_ms": 0, "message": {"type": "cc", "number": 4, "value": 84}},
+      {"at_ms": 0, "message": {"type": "cc", "number": 5, "value": 96}},
+      {"at_ms": 0, "message": {"type": "cc", "number": 68, "value": 127}},
+      {"at_ms": 100, "message": {"type": "note_on", "note": 48, "velocity": 80}},
+      {"at_ms": 270, "message": {"type": "midi2_poly_pressure", "note": 48, "value": 2952790016}},
+      {"at_ms": 445, "message": {"type": "cc", "number": 5, "value": 32}},
+      {"at_ms": 495, "message": {"type": "note_on", "note": 50, "velocity": 80}},
+      {"at_ms": 565, "message": {"type": "poly_pressure", "note": 50, "value": 53}},
+      {"at_ms": 610, "message": {"type": "note_off", "note": 50}},
+      {"at_ms": 820, "message": {"type": "note_off", "note": 48}}
+    ]
+  }
+}

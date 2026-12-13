@@ -12,7 +12,7 @@ mod room;
 mod waveguide;
 use body::BodyResonance;
 use room::Room;
-use waveguide::Waveguide;
+use waveguide::{BowJunction, Waveguide};
 
 const VOICES: usize = 32;
 const PARTIALS: usize = 12;
@@ -424,13 +424,16 @@ pub struct StringsDSP {
     waveguides: Box<[Waveguide]>,
     profile: Profile,
     waveguide_enabled: bool,
-    violin_bow: bool,
+    bow_controls: bool,
+    note_pressure_enabled: bool,
+    pressure_ramp_frames: u32,
     rate: f32,
     sustain: bool,
     legato: bool,
     spiccato: bool,
     legato_voice: Option<usize>,
     legato_keys: [u8; 128],
+    legato_pressure: [f64; 128],
     legato_count: usize,
     bow_position: f32,
     bow_target: f32,
@@ -460,25 +463,28 @@ impl StringsDSP {
             44_100.0
         };
         let profile = model.profile();
-        let violin_bow = model == StringModel::Violin && revision == ModelRevision::BuiltinV2;
+        let bow = model
+            .bow_profile(revision)
+            .map(|profile| BowJunction::new(rate, profile));
         let voices = if profile.body.is_some() { 8 } else { VOICES };
         Self {
             voices: vec![Voice::SILENT; voices].into_boxed_slice(),
             waveguides: {
                 let minimum_pitch = note_frequency(profile.low) * 430.0 / 440.0 * 0.885;
                 let length = ((rate / minimum_pitch).ceil() as usize + 2).next_power_of_two();
-                (0..voices)
-                    .map(|_| Waveguide::new(length, violin_bow.then_some(rate)))
-                    .collect()
+                (0..voices).map(|_| Waveguide::new(length, bow)).collect()
             },
             waveguide_enabled: true,
-            violin_bow,
+            bow_controls: bow.is_some(),
+            note_pressure_enabled: bow.is_some() && revision == ModelRevision::BuiltinV3,
+            pressure_ramp_frames: (rate * 0.012).ceil() as u32,
             rate,
             sustain: false,
             legato: false,
             spiccato: false,
             legato_voice: None,
             legato_keys: [0; 128],
+            legato_pressure: [0.0; 128],
             legato_count: 0,
             bow_position: profile.bow_position,
             bow_target: profile.bow_position,
@@ -522,10 +528,11 @@ impl StringsDSP {
         let is_legato = self.legato && articulation == Articulation::Bowed;
         if is_legato {
             self.remove_legato_key(note);
+            self.legato_pressure[note as usize] = 0.0;
             self.legato_keys[self.legato_count] = note as u8;
             self.legato_count += 1;
             if let Some(slot) = self.legato_voice {
-                self.voices[slot].retune(note, self.rate, self.performance_targets[3]);
+                self.retune_legato(slot, note);
                 return;
             }
         }
@@ -585,6 +592,14 @@ impl StringsDSP {
         }
     }
 
+    fn retune_legato(&mut self, slot: usize, note: u32) {
+        self.voices[slot].retune(note, self.rate, self.performance_targets[3]);
+        self.waveguides[slot].set_note_pressure(
+            self.legato_pressure[note as usize],
+            self.pressure_ramp_frames,
+        );
+    }
+
     pub(super) fn set_legato(&mut self, enabled: bool) {
         if self.legato != enabled {
             self.legato = enabled;
@@ -606,11 +621,7 @@ impl StringsDSP {
         if let Some(slot) = self.legato_voice {
             if self.voices[slot].note == note {
                 if let Some(previous) = self.legato_keys[..self.legato_count].last() {
-                    self.voices[slot].retune(
-                        u32::from(*previous),
-                        self.rate,
-                        self.performance_targets[3],
-                    );
+                    self.retune_legato(slot, u32::from(*previous));
                 } else {
                     self.legato_voice = None;
                 }
@@ -669,7 +680,7 @@ impl StringsDSP {
     }
 
     pub(super) fn set_bow(&mut self, number: u8, value: ControlValue) {
-        if self.violin_bow {
+        if self.bow_controls {
             match number {
                 2 => self.performance_targets[4] = value.unit() as f32,
                 4 => self.bow_target = value.unit() as f32,
@@ -679,11 +690,30 @@ impl StringsDSP {
         }
     }
 
+    pub(super) fn set_note_pressure(&mut self, note: u8, value: ControlValue) {
+        if !self.note_pressure_enabled {
+            return;
+        }
+        let amount = value.unit();
+        if self.legato_keys[..self.legato_count].contains(&note) {
+            self.legato_pressure[usize::from(note)] = amount;
+        }
+        for (voice, guide) in self.voices.iter().zip(&mut self.waveguides) {
+            if guide.active && voice.gate == Gate::Held && voice.note == u32::from(note) {
+                guide.set_note_pressure(amount, self.pressure_ramp_frames);
+            }
+        }
+    }
+
     pub(super) fn reset_bow(&mut self) {
-        if self.violin_bow {
+        if self.bow_controls {
             self.bow_target = self.profile.bow_position;
             self.performance_targets[4] = PERFORMANCE_DEFAULTS[4];
             self.performance_targets[10] = PERFORMANCE_DEFAULTS[10];
+            self.legato_pressure.fill(0.0);
+            for guide in &mut self.waveguides {
+                guide.set_note_pressure(0.0, self.pressure_ramp_frames);
+            }
         }
     }
 

@@ -51,6 +51,10 @@ Groovebox loops quantize note starts by default. Set `"recording_timing": "as_pl
 
 The eight-voice sampler supports 384 kHz stereo PCM32, round-robin layers, streamed WAVs and granular playback. [Sampler setup and WAV formats](docs/sampler.md)
 
+Use `denoise` to suppress background noise in mono or stereo recordings at the original sample rate up to 384 kHz. [Noise suppression and Rust API](docs/noise-suppression.md)
+
+Use `vocode` to apply the spectral envelope of a voice WAV to a carrier WAV at up to 384 kHz. [Vophex vocoder and settings](docs/vocoder.md)
+
 Select piano, spectral synthesis, bowed strings, analog synth, winds, or orchestral percussion with `--instrument`. Use `--effects-graph` to load a Synth patch graph and reconfigure it during playback. [Instrument options and MIDI CC](docs/instruments.md) · [Effects graphs and live reload](docs/effects-graph.md)
 
 Use an ALSA MIDI bridge or immediate OSC messages to drive the synth, map a sensor to CC, send MIDI notes to a calibrated CV/Gate DAC, or assign routes to separate stereo outputs. [Performance I/O and examples](docs/performance-io.md)

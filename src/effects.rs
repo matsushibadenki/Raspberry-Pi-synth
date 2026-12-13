@@ -1,18 +1,24 @@
 //! Reusable stereo effects. Processing runs in place with fixed storage.
 
 mod chorus;
+mod compressor;
+mod denoise;
 mod echo;
 mod looper;
 mod rack;
 mod reverb;
 mod ring;
 mod tap_fade;
+mod vocoder;
 pub use chorus::DimensionChorus;
+pub use compressor::{CompressorDetector, CompressorSettings, StereoCompressor};
+pub use denoise::NoiseSuppressor;
 pub use rack::{
     EffectEdit, EffectEditError, EffectGraph, EffectRack, EffectStatus, GraphControls,
     ImportOptions, ImportOutcome, ImportReport, MAX_EFFECT_IMPORT_BYTES,
 };
 pub use reverb::SkyReverb;
+pub use vocoder::{Vocoder, VocoderSettings};
 
 use serde::{Deserialize, Serialize};
 
@@ -20,58 +26,6 @@ use crate::audio::StereoFrame;
 use crate::ramp::Ramp;
 
 const MAX_DELAY_MS: f64 = 2_000.0;
-
-/// Stereo-linked peak compressor. Both channels use the same smoothed gain.
-pub struct StereoCompressor {
-    threshold: f64,
-    attack: f64,
-    release: f64,
-    gain: f64,
-}
-
-impl StereoCompressor {
-    pub fn new(rate: u32, threshold_db: f64) -> Option<Self> {
-        if !(1..=384_000).contains(&rate) || !(-60.0..=0.0).contains(&threshold_db) {
-            return None;
-        }
-        let coefficient = |seconds: f64| (-1.0 / (seconds * f64::from(rate))).exp();
-        Some(Self {
-            threshold: 10f64.powf(threshold_db / 20.0),
-            attack: coefficient(0.003),
-            release: coefficient(0.080),
-            gain: 1.0,
-        })
-    }
-
-    pub fn process(&mut self, frames: &mut [StereoFrame]) {
-        for frame in frames {
-            let peak = f64::from(frame[0].abs().max(frame[1].abs()));
-            let target = if peak > self.threshold {
-                0.25 + 0.75 * self.threshold / peak
-            } else {
-                1.0
-            };
-            let coefficient = if target < self.gain {
-                self.attack
-            } else {
-                self.release
-            };
-            self.gain = target + coefficient * (self.gain - target);
-            frame[0] *= self.gain as f32;
-            frame[1] *= self.gain as f32;
-        }
-    }
-
-    pub fn reset(&mut self) {
-        self.gain = 1.0;
-    }
-
-    pub fn advance_silence(&mut self, frames: usize) {
-        if self.gain != 1.0 {
-            self.gain = 1.0 + (self.gain - 1.0) * self.release.powf(frames as f64);
-        }
-    }
-}
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]

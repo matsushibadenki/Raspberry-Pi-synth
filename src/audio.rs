@@ -4,6 +4,13 @@ use serde::{Deserialize, Serialize};
 
 use crate::ramp::Ramp;
 
+pub mod filter_bank;
+pub mod resample;
+
+pub(crate) fn one_pole_coefficient(rate: f64, ms: f64) -> f64 {
+    -(-1_000.0 / (ms * rate)).exp_m1()
+}
+
 /// One stereo sample frame, ordered left then right.
 pub type StereoFrame = [f32; 2];
 /// Normalized stereo accumulator for full-resolution signed 32-bit PCM.

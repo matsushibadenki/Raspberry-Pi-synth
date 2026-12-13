@@ -1,5 +1,7 @@
 //! Instrument voicings for the shared bowed-string model.
 
+use super::ModelRevision;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum StringModel {
@@ -12,6 +14,14 @@ pub enum StringModel {
 }
 
 pub(super) type BodyProfile = [(f32, f32, f32); 6];
+
+#[derive(Clone, Copy)]
+pub(super) struct BowProfile {
+    pub(super) bridge_load: f32,
+    pub(super) bridge_seconds: f32,
+    pub(super) slip_seconds: f32,
+    pub(super) grip: f32,
+}
 
 #[derive(Clone, Copy)]
 pub(super) struct Profile {
@@ -27,6 +37,24 @@ pub(super) struct Profile {
 }
 
 impl StringModel {
+    pub(super) fn bow_profile(self, revision: ModelRevision) -> Option<BowProfile> {
+        // Initial voicings for the bridge reflection and rosin contact.
+        let (bridge_load, bridge_seconds, slip_seconds, grip) = match (self, revision) {
+            (_, ModelRevision::BuiltinV1) | (Self::Section, _) => return None,
+            (Self::Violin, _) => (0.18, 0.000050, 0.00070, 1.15),
+            (_, ModelRevision::BuiltinV2) => return None,
+            (Self::Viola, _) => (0.17, 0.000066, 0.00082, 1.20),
+            (Self::Cello, _) => (0.16, 0.000093, 0.00098, 1.26),
+            (Self::DoubleBass, _) => (0.15, 0.000128, 0.00115, 1.31),
+        };
+        Some(BowProfile {
+            bridge_load,
+            bridge_seconds,
+            slip_seconds,
+            grip,
+        })
+    }
+
     pub(super) fn profile(self) -> Profile {
         // Mode frequencies, decay times and gains are initial voicings.
         let (

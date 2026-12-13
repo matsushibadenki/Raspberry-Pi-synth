@@ -169,6 +169,78 @@ The engines use the 44.1–384 kHz ALSA path. Listening comparisons and Pi 5 mea
 
 [Piano F1 MIT license](../engines/piano/LICENSE) · [Roadmap](roadmap.md)
 
+## Analog ladder filter
+
+| MIDI | 日本語 | English | 简体中文 | Preset `parameters` |
+| --- | --- | --- | --- | --- |
+| CC74 | カットオフ／バンドパスの中心周波数 | Cutoff or band-pass center frequency | 截止频率或带通中心频率 | `cutoff_hz` (20–20000 Hz) |
+| CC71 | レゾナンス | Resonance | 共振 | `filter_resonance` (0–1) |
+| CC3 | フィルター入力のドライブ | Filter input drive | 滤波器输入驱动 | `filter_drive_db` (0–24 dB) |
+| CC12 | 傾斜切り替え | Slope selection | 斜率切换 | `filter_slope` (`"12_db"` or `"24_db"`) |
+| CC13 | フィルターの種類 | Filter mode | 滤波器类型 | `filter_mode` |
+
+**日本語**　`--instrument analog`、または `--live-route` で指定した `analog` のルートに使います。4段ラダーの積分と飽和する帰還を同じサンプルで解き、各ボイスに独立した状態を持たせます。レゾナンス最大付近では発音中のボイスで自己発振が可能です。カットオフ、レゾナンス、ドライブは10 msで平滑化し、MIDI 1.0／2.0で操作できます。MPEではCC71とCC3をマネージャーチャンネルへ送ります。ドライブとレゾナンスの欄を省略した旧プリセットでは、0 dBと約0.321を使用します。フィルターを更新したため、旧プリセットの音色にも変化があります。
+
+**English**　Use these controls on the `analog` instrument, including an analog live route. Each voice has its own four-pole ladder, with trapezoidal integrators and saturating feedback solved within the same sample. A held voice can self-oscillate near maximum resonance. Cutoff, resonance and drive ramp over 10 ms and are available over MIDI 1.0 and 2.0. Send CC71 and CC3 on the manager channel in MPE. Older presets without drive and resonance fields use 0 dB and about 0.321. The updated filter changes how those presets sound.
+
+**简体中文**　这些控制适用于 `analog` 音源和使用该音源的实时路由。每个声部的四极梯形滤波器具有独立状态，梯形积分与饱和反馈在同一采样内求解。共振接近最大值时，持续发声的声部可以自激振荡。截止频率、共振和驱动参数均在 10 ms 内平滑变化，支持 MIDI 1.0 与 2.0。使用 MPE 时，请在管理通道发送 CC71 和 CC3。旧预设省略驱动和共振字段时，使用 0 dB 和约 0.321。滤波器更新会改变旧预设的音色。
+
+| 傾斜 / Slope / 斜率 | MIDI 1.0 CC12 | MIDI 2.0 CC12 |
+| --- | --- | --- |
+| 12 dB/oct | 0–63 | `0x00000000`–`0x7FFFFFFF` |
+| 24 dB/oct | 64–127 | `0x80000000`–`0xFFFFFFFF` |
+
+| フィルターの種類 / Filter mode / 滤波器类型 | MIDI 1.0 CC13 | MIDI 2.0 CC13 | `parameters.filter_mode` |
+| --- | --- | --- | --- |
+| ローパス / Low-pass / 低通 | 0–42 | `0x00000000`–`0x55FFFFFF` | `"low_pass"` |
+| ハイパス / High-pass / 高通 | 43–84 | `0x56000000`–`0xA9FFFFFF` | `"high_pass"` |
+| バンドパス / Band-pass / 带通 | 85–127 | `0xAA000000`–`0xFFFFFFFF` | `"band_pass"` |
+
+**日本語**　演奏中は対象のアナログ音源ルートへCC12とCC13を送ります。MPEではマネージャーチャンネルへ送ります。種類と傾斜を変えると、同じラダーの出力を10 msでクロスフェードし、発音やレゾナンスの状態を引き継ぎます。プリセットの `parameters.filter_mode` と `parameters.filter_slope` はProgram Changeで呼び出せます。省略時はローパス24 dB/octです。バンドパスでの12／24は2極／4極を表し、中心周波数から離れた帯域の両側でそれぞれ約6／12 dB/oct減衰します。
+
+**English**　Send CC12 and CC13 to the analog route during playback. With MPE, send them on the manager channel. Mode and slope changes crossfade the outputs of a shared ladder over 10 ms while retaining voice and resonance state. Set `parameters.filter_mode` and `parameters.filter_slope` in a preset to recall them with Program Change. The default is 24 dB/oct low-pass. For band-pass, 12 and 24 denote two and four poles, with far-out attenuation of about 6 and 12 dB/oct on each side of the center frequency, respectively.
+
+**简体中文**　演奏时向目标模拟音源路由发送 CC12 和 CC13。使用 MPE 时，请在管理通道发送。切换类型或斜率时，同一个梯形滤波器的输出在 10 ms 内交叉淡化，保留发声与共振状态。在预设中设置 `parameters.filter_mode` 和 `parameters.filter_slope` 后，可通过 Program Change 调用。省略时默认为 24 dB/oct 低通。带通模式下，12 和 24 分别表示两极和四极，在远离中心频率的两侧各以约 6 和 12 dB/oct 衰减。
+
+**日本語**　96 kHz以下では2倍オーバーサンプリングとハーフバンドFIRでフィルター内部の非線形処理による折り返しを抑えます。この経路のFIR遅延は出力レートの7フレームです。96 kHzを超える場合はホストレートで処理します。実効カットオフは出力レートの42%以下です。
+
+**English**　At rates up to 96 kHz, 2× oversampling and half-band FIRs reduce folding from the filter's nonlinear stages. The FIRs add seven frames at the output rate. Above 96 kHz the ladder runs at the host rate. The effective cutoff is capped at 42% of the output rate.
+
+**简体中文**　采样率不超过 96 kHz 时，使用 2 倍过采样和半带 FIR 抑制滤波器非线性产生的混叠。FIR 引入输出采样率下的 7 帧延迟。超过 96 kHz 时，梯形滤波器以宿主采样率处理。实际截止频率最高为输出采样率的 42%。
+
+[Nonlinear ladder modeling (Huovilainen)](https://www.dafx.de/paper-archive/details/UervgvkeeDC1a4sWDluM4Q) · [Bilinear ladder and self-oscillation (D’Angelo and Välimäki)](https://research.spa.aalto.fi/publications/papers/icassp13-moog/)
+
+## Analog modulation
+
+| MIDI CC | 操作 / Control / 控制 | Preset `parameters.modulation` |
+| --- | --- | --- |
+| 14 | クロスFM深度 / Osc B → Osc A linear FM depth / 振荡器 B → A 线性调频深度 | `cross_fm_depth` (0–2 × carrier frequency) |
+| 15 | Osc Bの音程 / Osc B tuning / 振荡器 B 音高 | `oscillator_b_semitones` (−24–+24) |
+| 48 | エンベロープ → Osc Aの音程 / Envelope → Osc A pitch / 包络 → 振荡器 A 音高 | `envelope_pitch_semitones` (−24–+24) |
+| 49 | エンベロープ → カットオフ / Envelope → cutoff / 包络 → 截止频率 | `envelope_cutoff_octaves` (−8–+8) |
+| 50 | Osc B → カットオフ / Osc B → cutoff / 振荡器 B → 截止频率 | `oscillator_cutoff_octaves` (−4–+4) |
+
+**日本語**　アナログ音源のルートにCCを送り、MPEではマネージャーチャンネルを使います。CC15とCC48–50は中央で0になり、CC14は最小値でクロスFMを解除します。MIDI 2.0のCCは32ビットのまま変調量へ変換します。各ボイスは振幅用とは独立したADSRを持ち、変調量とOsc Bの音程は10 msで平滑化します。Osc Bの正弦成分でOsc Aを線形FMし、深度が十分なときは負の瞬時周波数も通過します。高音域では側波帯の余裕に応じてFM深度と鋸歯状波の倍音を抑えます。旧プリセットで `modulation` を省略したときの変調量は0です。
+
+**English**　Send these CCs to an analog route or to the manager channel in MPE. CC15 and CC48–50 are zero at center. CC14 disables cross-FM at its minimum. MIDI 2.0 CCs retain their 32-bit resolution when mapped to modulation depth. Each voice carries a separate modulation ADSR, and depth and Osc B tuning ramp over 10 ms. The sine component of Osc B applies linear FM to Osc A. Its instantaneous frequency can cross zero when depth is high enough. At high pitches the DSP reduces FM depth and saw harmonics to leave room for sidebands. Older presets that omit `modulation` use zero depth.
+
+**简体中文**　把这些 CC 发送至模拟音源路由，使用 MPE 时发送至管理通道。CC15 和 CC48–50 的中点为 0，CC14 在最小值关闭交叉调频。MIDI 2.0 CC 按 32 位精度映射到调制深度。每个声部拥有独立的调制 ADSR，调制量和振荡器 B 的音高在 10 ms 内平滑变化。振荡器 B 的正弦分量对 A 进行线性调频。深度足够时，瞬时频率可以穿过零点。高音区会按边带余量降低调频深度和锯齿波谐波。旧预设若省略 `modulation`，各调制深度为 0。
+
+```json
+{
+  "envelope": {"attack_ms": 8.0, "decay_ms": 220.0, "sustain": 0.15, "release_ms": 160.0},
+  "envelope_pitch_semitones": 2.0,
+  "envelope_cutoff_octaves": 3.0,
+  "oscillator_cutoff_octaves": 0.25,
+  "cross_fm_depth": 0.55,
+  "oscillator_b_semitones": 7.0
+}
+```
+
+このオブジェクトは `parameters.modulation` に入れます。 / Put this object under `parameters.modulation`. / 将此对象放在 `parameters.modulation` 中。
+
+[Poly Mod reference (Sequential)](https://www.sequential.com/wp-content/uploads/2021/02/Prophet-5-Users-Guide-1.3.pdf#page=45)
+
 ## オーケストラ物理モデル / Orchestral physical models / 管弦乐物理模型
 
 ```sh
@@ -213,6 +285,9 @@ The four instruments share a bowed-string waveguide with individual body modes a
 | MIDI CC | 操作 / Action / 操作 |
 | --- | --- |
 | 1 | 表現 / Expression / 表情 |
+| 2 | 弓圧 / Bow pressure / 弓压 |
+| 4 | 弓の位置。値が大きいほど駒寄り / Bow position. Higher values move toward the bridge / 运弓位置。数值越大越靠近琴桥 |
+| 5 | 弓速と方向。中央で停止 / Signed bow speed. Center stops the bow / 弓速与方向。中点停止 |
 | 64 | サステイン / Sustain / 延音 |
 | 68 | レガート。押鍵が重なると同じ弓弦の状態で音程を移す / Legato. Overlapping keys retune the same sounding string / 连奏。重叠按键在同一发音弦上变调 |
 | 74 | 明るさ / Brightness / 亮度 |
@@ -224,6 +299,12 @@ The four instruments share a bowed-string waveguide with individual body modes a
 Use `--instrument strings` for the existing section. The solo resonances are initial voicings. Comparison with recordings and measurement at 384 kHz on Pi 5 remain pending.
 
 原有弦乐组使用 `--instrument strings`。独奏弦乐的共鸣使用初始调校值。实录对比与 Pi 5 上的 384 kHz 测量仍待验证。
+
+独奏弦4楽器はMIDI 1.0のポリフォニック・キープレッシャーとMIDI 2.0の32ビット・ポリフォニック・プレッシャーを受け付けます。値を上げると対象の押鍵中の音だけ弓圧が増し、0でCC2の基準に戻ります。約12 msで平滑化し、弓返しやレガートで弦の振動を引き継ぎます。レガートから元の押鍵音へ戻ると、その音のプレッシャーも復元します。
+
+The four solo strings accept MIDI 1.0 Polyphonic Key Pressure and MIDI 2.0 32-bit Poly Pressure. Higher values add bow force to the addressed held note. Zero returns it to the CC2 setting. Changes ramp over about 12 ms. Bow reversals and legato preserve the string vibration. Returning to a held note in legato restores its pressure.
+
+四种独奏弦乐支持 MIDI 1.0 复音触后与 MIDI 2.0 的 32 位复音触后。提高数值只增加指定按住音符的弓压，设置为 0 则恢复 CC2 的基础弓压。变化在约 12 毫秒内平滑完成。换弓和连奏会保留弦振动。连奏返回仍按住的音符时恢复该音符的触后值。
 
 ### 木管の音域・運指と奏法 / Woodwind ranges, fingering, and articulation / 木管音域、指法与奏法
 
@@ -318,7 +399,7 @@ Enable CC65 before holding a key to roll with alternating strike positions and f
 
 ## 第92段階の操作 / Stage 92 controls / 第 92 阶段控制
 
-- ヴァイオリン / Violin / 小提琴 — CC2 弓圧 / Bow pressure / 弓压 · CC4 弓の位置 / Bow position / 运弓位置 · CC5 弓速と方向 / Signed bow speed / 弓速与方向
+- 独奏弦4楽器 / Four solo strings / 四种独奏弦乐 — CC2 弓圧 / Bow pressure / 弓压 · CC4 弓の位置 / Bow position / 运弓位置 · CC5 弓速と方向 / Signed bow speed / 弓速与方向
 - トランペット / Trumpet / 小号 — CC5 唇の張り / Lip tension / 唇部张力
 - ティンパニ / Timpani / 定音鼓 — CC4 マレットの硬さ / Mallet hardness / 槌头硬度
 

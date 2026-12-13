@@ -13,7 +13,11 @@ pub mod preset;
 pub mod rhythm;
 pub mod sampler;
 pub mod ump;
-pub use poly::{Parameters, PolySynth, VOICE_COUNT, Waveform};
+pub mod wav;
+pub use poly::{
+    AnalogModulation, FilterMode, FilterSlope, ModulationEnvelope, Parameters, PolySynth,
+    VOICE_COUNT, Waveform,
+};
 use std::f64::consts::TAU;
 
 const RAMP_SECONDS: f64 = 0.005;

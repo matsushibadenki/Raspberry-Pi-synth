@@ -1,0 +1,12 @@
+{
+  "threshold_db": -18,
+  "ratio": 4,
+  "knee_db": 6,
+  "attack_ms": 8,
+  "release_ms": 120,
+  "detector": "rms",
+  "rms_ms": 10,
+  "sidechain_hp_hz": 80,
+  "makeup_db": 2,
+  "mix": 0.75
+}

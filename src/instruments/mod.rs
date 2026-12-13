@@ -73,8 +73,9 @@ impl InstrumentKind {
 #[serde(rename_all = "snake_case")]
 pub enum ModelRevision {
     BuiltinV1,
-    #[default]
     BuiltinV2,
+    #[default]
+    BuiltinV3,
 }
 
 enum EngineState {
@@ -198,6 +199,11 @@ impl StereoInstrument {
                 ));
             }
             Message::Midi2PitchBend(position) => self.bend(ControlValue::Midi2(position).bipolar()),
+            Message::PolyPressure { note, value } if note < 128 => {
+                if let EngineState::Strings(engine) = &mut self.engine {
+                    engine.set_note_pressure(note, value);
+                }
+            }
             Message::InputReset => {
                 self.release();
                 self.bend(0.0);

@@ -1,6 +1,12 @@
 #[path = "groovebox.rs"]
 mod groovebox;
 use groovebox::Groovebox;
+#[cfg(test)]
+#[path = "render_profile.rs"]
+mod render_profile;
+#[path = "vocoder_input.rs"]
+mod vocoder_input;
+use vocoder_input::{LiveVocoder, Source as VocoderSource};
 
 use std::error::Error;
 use std::path::{Path, PathBuf};
@@ -13,7 +19,9 @@ use alsa::poll::{self, Descriptors, Flags};
 use alsa::seq::{Connect, EvCtrl, EvNote, Event, EventType};
 use raspberry_pi_synth::PolySynth;
 use raspberry_pi_synth::audio::{LinearGain, MixGate, MixStrip, StereoFrame, StereoFrame64};
-use raspberry_pi_synth::effects::{self, DimensionChorus, EffectRack, SkyReverb, StereoDelay};
+use raspberry_pi_synth::effects::{
+    self, CompressorSettings, DimensionChorus, EffectRack, SkyReverb, StereoDelay, VocoderSettings,
+};
 use raspberry_pi_synth::hardware::midi::{
     self as midi_device, Connection, InputName, InputSelector,
 };
@@ -41,6 +49,8 @@ use crate::monitor::{
 const QUEUE_CAPACITY: usize = 256;
 const MULTI_ROUTE_QUEUE_CAPACITY: usize = 1024;
 const ROUTE_COUNT: usize = RouteAddress::COUNT;
+const VOCODER_MIX_CC: u8 = 51;
+const DEFAULT_VOCODER_MIC_RATE: u32 = 48_000;
 const UPPER_MANAGER_ROUTE: u16 = u16::MAX - 3;
 const LOWER_MANAGER_ROUTE: u16 = u16::MAX - 2;
 
@@ -315,6 +325,26 @@ impl Route {
                 self.apply_effect_selector(number, ControlValue::Midi2(value));
             }
             Message::ControlChange {
+                number: VOCODER_MIX_CC,
+                value,
+            } if self.output.vocoder.is_some() => {
+                self.output
+                    .vocoder
+                    .as_mut()
+                    .unwrap()
+                    .set_mix(ControlValue::Midi1(value).unit());
+            }
+            Message::Midi2ControlChange {
+                number: VOCODER_MIX_CC,
+                value,
+            } if self.output.vocoder.is_some() => {
+                self.output
+                    .vocoder
+                    .as_mut()
+                    .unwrap()
+                    .set_mix(ControlValue::Midi2(value).unit());
+            }
+            Message::ControlChange {
                 number: number @ (10 | 11 | 16..=31 | 85..=87 | 91 | 93 | 102..=111),
                 value,
             } => {
@@ -468,6 +498,8 @@ impl Route {
         if frame <= self.cursor {
             return;
         }
+        #[cfg(test)]
+        let _route_profile = render_profile::span(render_profile::Stage::Route);
         let mix = if self.output_pair == 0 {
             mix
         } else {
@@ -516,6 +548,7 @@ impl Route {
         if !has_audio {
             self.synth.advance_silence(range.len());
             if !self.output.delay.has_tail()
+                && self.output.vocoder.is_none()
                 && self.output.chorus.is_none()
                 && self.output.reverb.is_none()
                 && self
@@ -543,6 +576,9 @@ impl Route {
         let input = &mut mono[range.clone()];
         let output = &mut scratch[range.clone()];
         if has_audio {
+            #[cfg(test)]
+            let _instrument_profile =
+                render_profile::span_frames(render_profile::Stage::Instrument, input.len());
             self.synth.render(input);
         } else {
             input.fill(0.0);
@@ -561,7 +597,7 @@ impl Route {
 
 #[derive(Clone, Copy, Default)]
 struct SoundOptions<'a> {
-    compressor_db: Option<f64>,
+    compressor: Option<CompressorSettings>,
     sampler_bank: Option<&'a Arc<Bank>>,
     rhythm: Option<&'a Arc<Sequence>>,
     instrument: InstrumentKind,
@@ -1006,6 +1042,11 @@ impl Renderer {
         }
         for route in &mut self.routes {
             route.cursor = 0;
+            if let Some(vocoder) = &mut route.output.vocoder {
+                #[cfg(test)]
+                let _vocoder_profile = render_profile::span(render_profile::Stage::Vocoder);
+                vocoder.begin_block(mix.len());
+            }
             if route.output_pair != 0 {
                 route.separate_mix[..mix.len()].fill([0.0; 2]);
             }
@@ -1015,6 +1056,8 @@ impl Renderer {
         }
         let frames = mix.len();
         // Input is drained once. Other routes do not split at this route's events.
+        #[cfg(test)]
+        let midi_profile = render_profile::span(render_profile::Stage::Midi);
         for _ in 0..QUEUE_CAPACITY {
             let Some(mut event) = self.pending.take().or_else(|| self.queue.pop().ok()) else {
                 break;
@@ -1192,6 +1235,8 @@ impl Renderer {
                 }
             }
         }
+        #[cfg(test)]
+        drop(midi_profile);
         if let Some(groovebox) = &mut self.groovebox {
             groovebox.advance(&mut self.routes, frames, mono, scratch, mix);
         }
@@ -1466,6 +1511,7 @@ fn publish_monitor(
                         .instrument
                         .as_ref()
                         .and_then(StereoInstrument::stream_missing_voice_frames),
+                    vocoder: route.output.vocoder.as_ref().map(LiveVocoder::status),
                     instrument: route.kind,
                     mpe_lower_members: if index < renderer.track_start {
                         route.synth.mpe_lower_members()
@@ -1585,6 +1631,7 @@ struct GraphTransition {
 }
 
 struct OutputStage {
+    vocoder: Option<LiveVocoder>,
     compressor: Option<effects::StereoCompressor>,
     strip: MixStrip,
     delay: StereoDelay,
@@ -1618,11 +1665,12 @@ impl OutputStage {
             .ok_or("delay time must be 1–2000 ms, feedback 0–0.95, and mix 0–1")?;
         Ok(Self {
             strip,
+            vocoder: None,
             compressor: sound
-                .compressor_db
-                .map(|db| {
-                    effects::StereoCompressor::new(rate, db)
-                        .ok_or("compressor threshold must be -60 to 0 dB")
+                .compressor
+                .map(|settings| {
+                    effects::StereoCompressor::with_settings(rate, settings)
+                        .ok_or("invalid compressor settings")
                 })
                 .transpose()?,
             delay,
@@ -1714,6 +1762,7 @@ impl OutputStage {
         mix: &mut [StereoFrame64],
     ) {
         if self.delay.is_bypassed()
+            && self.vocoder.is_none()
             && self.compressor.is_none()
             && self.chorus.is_none()
             && self.reverb.is_none()
@@ -1745,6 +1794,12 @@ impl OutputStage {
     }
 
     fn process_effects(&mut self, stereo: &mut [StereoFrame]) {
+        if let Some(vocoder) = &mut self.vocoder {
+            #[cfg(test)]
+            let _vocoder_profile =
+                render_profile::span_frames(render_profile::Stage::Vocoder, stereo.len());
+            vocoder.process(stereo);
+        }
         if let Some(compressor) = &mut self.compressor {
             compressor.process(stereo);
         }
@@ -1792,6 +1847,9 @@ impl OutputStage {
             tail.stop_tail();
         }
         self.delay.clear();
+        if let Some(vocoder) = &mut self.vocoder {
+            vocoder.reset();
+        }
         if let Some(compressor) = &mut self.compressor {
             compressor.reset();
         }
@@ -1833,6 +1891,10 @@ fn play(source: MidiSource, device: &str, options: Options<'_>) -> Result<(), Bo
         groovebox_path,
         panel_gpio,
         panel_oled,
+        vocoder_source,
+        vocoder_route,
+        vocoder_settings,
+        vocoder_mic_rate,
     } = options;
     if matches!(&source, MidiSource::Sequencer(_)) {
         if ump_group.is_some() || live_routes.iter().any(|route| route.assignment.is_none()) {
@@ -1938,6 +2000,25 @@ fn play(source: MidiSource, device: &str, options: Options<'_>) -> Result<(), Bo
             ..sound
         };
         routes.push(Route::new(route.address, settings.rate, patch, options)?);
+    }
+    if let Some(source) = vocoder_source {
+        let address = vocoder_route.unwrap_or(primary.address);
+        let route = routes
+            .iter_mut()
+            .find(|route| route.address == address)
+            .ok_or("vocoder route must be a configured live MIDI route")?;
+        let settings_file: VocoderSettings = vocoder_settings
+            .map(preset::read)
+            .transpose()?
+            .map(|bytes| serde_json::from_slice(&bytes))
+            .transpose()?
+            .unwrap_or_default();
+        route.output.vocoder = Some(LiveVocoder::start(
+            source,
+            vocoder_mic_rate.unwrap_or(DEFAULT_VOCODER_MIC_RATE),
+            settings.rate,
+            settings_file,
+        )?);
     }
     let song = groovebox_path
         .map(|path| {
@@ -2351,7 +2432,7 @@ fn simulate(options: Options<'_>) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-const USAGE: &str = "usage: synth <MIDI client:port> <PCM device> or synth --midi-names CLIENT PORT <PCM device> or synth --ump ENDPOINT <PCM device> [--ump-group 0–15 | --ump-route GROUP:CHANNEL ...] [--live-route GROUP:CHANNEL INSTRUMENT [SAMPLER_BANK] ...] [--mpe-lower MEMBERS] [--mpe-upper MEMBERS] [--instrument NAME] [--sample-bank JSON] [--rhythm JSON | --groovebox JSON] [--output-pair GROUP:CHANNEL PAIR] [--compressor-db DB] [--chorus-mix VALUE] [--reverb-mix VALUE] [--preset PATH] [--program-bank DIRECTORY] [--effects-graph PATH] [--monitor] [--panel-gpio CHIP] [--panel-oled I2C] [--sample-rate HZ] [--pcm-format s16|s24|s32] [--period-frames N] [--midi-channel N] [--pan VALUE] [--mix-gain-db DB] [--delay-ms MS] [--delay-feedback VALUE] [--delay-mix VALUE] | synth --list-devices [--no-midi-ci] | synth --probe-pcm hw:DEVICE [--pairs N] | synth --osc-listen IP:PORT PCM [playback options] | synth --midi-cv CLIENT:PORT CHANNEL CALIBRATION.json | synth --simulate [PCM and effects options] | synth --save-preset PATH [SOURCE] | synth --record-sample DEVICE OUTPUT.wav RATE CHANNELS FRAMES [--pcm-format s16|s32] | synth --export-song SONG.json NEW.wav [--sample-rate HZ] [--repeats N] [--effects-graph GRAPH.json] | synth --cut-sample INPUT.wav OUTPUT.wav START END [CROSSFADE_FRAMES] | synth --trim-sample INPUT.wav OUTPUT.wav START END";
+const USAGE: &str = "usage: synth <MIDI client:port> <PCM device> or synth --midi-names CLIENT PORT <PCM device> or synth --ump ENDPOINT <PCM device> [--ump-group 0–15 | --ump-route GROUP:CHANNEL ...] [--live-route GROUP:CHANNEL INSTRUMENT [SAMPLER_BANK] ...] [--mpe-lower MEMBERS] [--mpe-upper MEMBERS] [--instrument NAME] [--sample-bank JSON] [--rhythm JSON | --groovebox JSON] [--output-pair GROUP:CHANNEL PAIR] [--compressor-db DB | --compressor-settings JSON] [--vocoder-wav WAV | --vocoder-mic PCM] [--vocoder-route GROUP:CHANNEL] [--vocoder-mic-rate HZ] [--vocoder-settings JSON] [--chorus-mix VALUE] [--reverb-mix VALUE] [--preset PATH] [--program-bank DIRECTORY] [--effects-graph PATH] [--monitor] [--panel-gpio CHIP] [--panel-oled I2C] [--sample-rate HZ] [--pcm-format s16|s24|s32] [--period-frames N] [--midi-channel N] [--pan VALUE] [--mix-gain-db DB] [--delay-ms MS] [--delay-feedback VALUE] [--delay-mix VALUE] | synth --list-devices [--no-midi-ci] | synth --probe-pcm hw:DEVICE [--pairs N] | synth --osc-listen IP:PORT PCM [playback options] | synth --midi-cv CLIENT:PORT CHANNEL CALIBRATION.json | synth --simulate [PCM and effects options] | synth --save-preset PATH [SOURCE] | synth --record-sample DEVICE OUTPUT.wav RATE CHANNELS FRAMES [--pcm-format s16|s32] | synth --export-song SONG.json NEW.wav [--sample-rate HZ] [--repeats N] [--effects-graph GRAPH.json] | synth --cut-sample INPUT.wav OUTPUT.wav START END [CROSSFADE_FRAMES] | synth --trim-sample INPUT.wav OUTPUT.wav START END";
 
 #[derive(Clone, Copy)]
 struct RouteInstrument<'a> {
@@ -2385,6 +2466,10 @@ struct Options<'a> {
     groovebox_path: Option<&'a Path>,
     panel_gpio: Option<&'a Path>,
     panel_oled: Option<&'a Path>,
+    vocoder_source: Option<VocoderSource<'a>>,
+    vocoder_route: Option<RouteAddress>,
+    vocoder_settings: Option<&'a Path>,
+    vocoder_mic_rate: Option<u32>,
 }
 
 fn parse_options(args: &[String], simulation: bool) -> Result<Options<'_>, Box<dyn Error>> {
@@ -2396,8 +2481,44 @@ fn parse_options(args: &[String], simulation: bool) -> Result<Options<'_>, Box<d
     let mut args = args.iter();
     while let Some(option) = args.next() {
         match option.as_str() {
-            "--compressor-db" if !simulation && options.sound.compressor_db.is_none() => {
-                options.sound.compressor_db = Some(args.next().ok_or(USAGE)?.parse()?);
+            "--vocoder-wav" | "--vocoder-mic"
+                if !simulation && options.vocoder_source.is_none() =>
+            {
+                let value = args.next().ok_or(USAGE)?;
+                options.vocoder_source = Some(if option == "--vocoder-wav" {
+                    VocoderSource::Wav(Path::new(value))
+                } else {
+                    VocoderSource::Microphone(value)
+                });
+            }
+            "--vocoder-settings" if !simulation && options.vocoder_settings.is_none() => {
+                options.vocoder_settings = Some(Path::new(args.next().ok_or(USAGE)?));
+            }
+            "--vocoder-mic-rate" if !simulation && options.vocoder_mic_rate.is_none() => {
+                let rate = args.next().ok_or(USAGE)?.parse()?;
+                if !(8_000..=384_000).contains(&rate) {
+                    return Err("vocoder mic rate must be 8000–384000 Hz".into());
+                }
+                options.vocoder_mic_rate = Some(rate);
+            }
+            "--compressor-db" if !simulation && options.sound.compressor.is_none() => {
+                let threshold_db = args.next().ok_or(USAGE)?.parse()?;
+                let settings = CompressorSettings {
+                    threshold_db,
+                    ..CompressorSettings::default()
+                };
+                if !settings.is_valid() {
+                    return Err("compressor threshold must be -60 to 0 dB".into());
+                }
+                options.sound.compressor = Some(settings);
+            }
+            "--compressor-settings" if !simulation && options.sound.compressor.is_none() => {
+                let path = Path::new(args.next().ok_or(USAGE)?);
+                let settings: CompressorSettings = serde_json::from_slice(&preset::read(path)?)?;
+                if !settings.is_valid() {
+                    return Err(format!("{}: invalid compressor settings", path.display()).into());
+                }
+                options.sound.compressor = Some(settings);
             }
             "--instrument" if !simulation && instrument.is_none() => {
                 instrument = Some(
@@ -2444,7 +2565,7 @@ fn parse_options(args: &[String], simulation: bool) -> Result<Options<'_>, Box<d
             "--program-bank" if !simulation && options.program_bank.is_none() => {
                 options.program_bank = Some(Path::new(args.next().ok_or(USAGE)?));
             }
-            "--ump-route" | "--live-route" | "--output-pair" if !simulation => {
+            "--ump-route" | "--live-route" | "--output-pair" | "--vocoder-route" if !simulation => {
                 let value = args.next().ok_or(USAGE)?;
                 let (group, channel) = value
                     .split_once(':')
@@ -2455,6 +2576,12 @@ fn parse_options(args: &[String], simulation: bool) -> Result<Options<'_>, Box<d
                     .ok_or("MIDI channel must be 1–16")?;
                 let address = RouteAddress::new(group.parse()?, channel)
                     .ok_or("UMP group must be 0–15 and MIDI channel 1–16")?;
+                if option == "--vocoder-route" {
+                    if options.vocoder_route.replace(address).is_some() {
+                        return Err("select one live vocoder route".into());
+                    }
+                    continue;
+                }
                 if option == "--output-pair" {
                     let pair = args.next().ok_or(USAGE)?.parse()?;
                     if !(1..=16).contains(&pair)
@@ -2553,6 +2680,16 @@ fn parse_options(args: &[String], simulation: bool) -> Result<Options<'_>, Box<d
         }
     }
     options.sound.instrument = instrument.unwrap_or_default();
+    if options.vocoder_source.is_none()
+        && (options.vocoder_settings.is_some() || options.vocoder_route.is_some())
+    {
+        return Err("vocoder settings and route require --vocoder-wav or --vocoder-mic".into());
+    }
+    if options.vocoder_mic_rate.is_some()
+        && !matches!(options.vocoder_source, Some(VocoderSource::Microphone(_)))
+    {
+        return Err("--vocoder-mic-rate requires --vocoder-mic".into());
+    }
     if options.groovebox_path.is_some() && options.rhythm_path.is_some() {
         return Err("--groovebox and --rhythm are mutually exclusive".into());
     }

@@ -1,6 +1,10 @@
+mod modulation;
 mod mpe;
-use crate::instruments::analog::Ladder;
+use crate::instruments::analog::{
+    DEFAULT_RESONANCE, Ladder, LadderFrame, LadderOutput, LadderOutputFade, saturate_voice,
+};
 use crate::ramp::Ramp;
+pub use modulation::{AnalogModulation, ModulationEnvelope};
 use mpe::{Member, VoiceExpression};
 use serde::{Deserialize, Serialize};
 use std::f32::consts::{PI, TAU};
@@ -19,11 +23,41 @@ pub enum Waveform {
     Saw,
 }
 
+/// Output response of the analog synth's resonant ladder filter.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FilterMode {
+    #[default]
+    LowPass,
+    HighPass,
+    BandPass,
+}
+
+/// Output slope of the analog synth's resonant ladder filter.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+pub enum FilterSlope {
+    #[serde(rename = "12_db")]
+    Db12,
+    #[default]
+    #[serde(rename = "24_db")]
+    Db24,
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Parameters {
     pub waveform: Waveform,
     pub cutoff_hz: f64,
+    #[serde(default)]
+    pub filter_mode: FilterMode,
+    #[serde(default)]
+    pub filter_slope: FilterSlope,
+    #[serde(default = "default_filter_resonance")]
+    pub filter_resonance: f64,
+    #[serde(default)]
+    pub filter_drive_db: f64,
+    #[serde(default)]
+    pub modulation: AnalogModulation,
     pub attack_ms: f64,
     pub decay_ms: f64,
     pub sustain: f64,
@@ -31,11 +65,20 @@ pub struct Parameters {
     pub gain_db: f64,
 }
 
+const fn default_filter_resonance() -> f64 {
+    DEFAULT_RESONANCE
+}
+
 impl Default for Parameters {
     fn default() -> Self {
         Self {
             waveform: Waveform::Sine,
             cutoff_hz: 18_000.0,
+            filter_mode: FilterMode::default(),
+            filter_slope: FilterSlope::default(),
+            filter_resonance: DEFAULT_RESONANCE,
+            filter_drive_db: 0.0,
+            modulation: AnalogModulation::default(),
             attack_ms: 5.0,
             decay_ms: 100.0,
             sustain: 0.8,
@@ -48,6 +91,9 @@ impl Default for Parameters {
 impl Parameters {
     pub(crate) fn is_valid(self) -> bool {
         (20.0..=20_000.0).contains(&self.cutoff_hz)
+            && (0.0..=1.0).contains(&self.filter_resonance)
+            && (0.0..=24.0).contains(&self.filter_drive_db)
+            && self.modulation.is_valid()
             && (0.0..=1.0).contains(&self.sustain)
             && (-60.0..=24.0).contains(&self.gain_db)
             && [self.attack_ms, self.decay_ms, self.release_ms]
@@ -81,6 +127,45 @@ enum Envelope {
     },
 }
 
+impl Envelope {
+    fn next_level(&mut self, level: &mut f64, sustain: f64, decay_frames: u32) -> bool {
+        match self {
+            Self::Attack { frame, total } => {
+                *frame += 1;
+                *level = f64::from(*frame) / f64::from(*total);
+                if frame == total {
+                    *self = Self::Decay {
+                        frame: 0,
+                        total: decay_frames,
+                    };
+                }
+            }
+            Self::Decay { frame, total } => {
+                *frame += 1;
+                *level = 1.0 + (sustain - 1.0) * (f64::from(*frame) / f64::from(*total));
+                if frame == total {
+                    *self = Self::Sustain;
+                }
+            }
+            Self::Sustain => *level = sustain,
+            Self::Release {
+                frame,
+                total,
+                start,
+                ..
+            } => {
+                *frame += 1;
+                if frame == total {
+                    *level = 0.0;
+                    return false;
+                }
+                *level = *start * (1.0 - f64::from(*frame) / f64::from(*total));
+            }
+        }
+        true
+    }
+}
+
 struct Voice {
     note: u8,
     note_id: u64,
@@ -94,56 +179,30 @@ struct Voice {
     pedal_held: bool,
     envelope: Envelope,
     level: f64,
+    mod_envelope: Option<Envelope>,
+    mod_level: f64,
     filtered: f64,
     detuned_phase: f64,
-    ladder: Ladder,
+    ladder: Option<Ladder>,
     last: f64,
 }
 
 impl Voice {
-    fn next_level(&mut self, sustain: f64, decay_frames: u32) -> bool {
-        match &mut self.envelope {
-            Envelope::Attack { frame, total } => {
-                *frame += 1;
-                self.level = f64::from(*frame) / f64::from(*total);
-                if frame == total {
-                    self.envelope = Envelope::Decay {
-                        frame: 0,
-                        total: decay_frames,
-                    };
-                }
-            }
-            Envelope::Decay { frame, total } => {
-                *frame += 1;
-                self.level = 1.0 + (sustain - 1.0) * (f64::from(*frame) / f64::from(*total));
-                if frame == total {
-                    self.envelope = Envelope::Sustain;
-                }
-            }
-            Envelope::Sustain => self.level = sustain,
-            Envelope::Release {
-                frame,
-                total,
-                start,
-                ..
-            } => {
-                *frame += 1;
-                if frame == total {
-                    return false;
-                }
-                self.level = *start * (1.0 - f64::from(*frame) / f64::from(*total));
-            }
-        }
-        true
-    }
-
-    fn release(&mut self, total: u32, order: u64) {
+    fn release(&mut self, total: u32, mod_total: u32, order: u64) {
         self.envelope = Envelope::Release {
             frame: 0,
             total,
             start: self.level,
             order,
         };
+        if let Some(envelope) = &mut self.mod_envelope {
+            *envelope = Envelope::Release {
+                frame: 0,
+                total: mod_total,
+                start: self.mod_level,
+                order,
+            };
+        }
     }
 }
 
@@ -181,6 +240,48 @@ struct WaveTables {
     saw: Vec<f32>,
 }
 
+impl WaveTables {
+    fn oscillator(&self, phase: f64, saw_mix: f64, saw: impl FnOnce() -> f64) -> f64 {
+        let sine = if saw_mix < 1.0 {
+            (1.0 - saw_mix) * lookup(&self.sine, phase)
+        } else {
+            0.0
+        };
+        if saw_mix > 0.0 {
+            sine + saw_mix * saw()
+        } else {
+            sine
+        }
+    }
+
+    fn saw(&self, phase: f64, table: usize) -> f64 {
+        let offset = table * TABLE_SIZE;
+        lookup(&self.saw[offset..offset + TABLE_SIZE], phase)
+    }
+
+    fn saw_with_budget(&self, phase: f64, normal: usize, harmonics: f64, protection: f64) -> f64 {
+        if protection == 0.0 || harmonics >= (2 << normal) as f64 {
+            return self.saw(phase, normal);
+        }
+        let harmonics = harmonics.max(1.0);
+        let upper = (harmonics as usize).ilog2().min(normal as u32) as usize;
+        let lower = upper.saturating_sub(1);
+        let start = self.saw(phase, lower);
+        let limited = if lower == upper {
+            start
+        } else {
+            let blend = harmonics / (1 << upper) as f64 - 1.0;
+            start + blend * (self.saw(phase, upper) - start)
+        };
+        if protection >= 1.0 {
+            limited
+        } else {
+            let unmodulated = self.saw(phase, normal);
+            unmodulated + protection * (limited - unmodulated)
+        }
+    }
+}
+
 static WAVE_TABLES: std::sync::OnceLock<WaveTables> = std::sync::OnceLock::new();
 
 /// An eight-voice engine for one MIDI input stream.
@@ -203,6 +304,10 @@ pub struct PolySynth {
     tables: &'static WaveTables,
     parameters: Parameters,
     filter: Ramp,
+    filter_output: LadderOutputFade,
+    filter_resonance: Ramp,
+    filter_drive: Ramp,
+    modulation: Option<modulation::Controls>,
     gain: Ramp,
     sustain: Ramp,
     saw_mix: Ramp,
@@ -264,6 +369,13 @@ impl PolySynth {
                 parameters.cutoff_hz,
                 analog,
             )),
+            filter_output: LadderOutputFade::new(LadderOutput::new(
+                parameters.filter_mode,
+                parameters.filter_slope,
+            )),
+            filter_resonance: Ramp::new(parameters.filter_resonance),
+            filter_drive: Ramp::new(1.0),
+            modulation: analog.then(|| modulation::Controls::new(sample_rate)),
             gain: Ramp::new(1.0),
             sustain: Ramp::new(parameters.sustain),
             saw_mix: Ramp::new(0.0),
@@ -276,6 +388,10 @@ impl PolySynth {
             smooth_frames: Self::frames(sample_rate, 10.0),
             fade_frames: Self::frames(sample_rate, 5.0),
         })
+    }
+
+    pub(crate) fn uses_ladder(&self) -> bool {
+        self.analog
     }
 
     /// Returns the current parameter targets. Continuous values may be ramping.
@@ -309,6 +425,30 @@ impl PolySynth {
                 Self::filter_coefficient(self.sample_rate, parameters.cutoff_hz, self.analog),
                 self.smooth_frames,
             );
+        }
+        if self.analog
+            && (parameters.filter_mode != previous.filter_mode
+                || parameters.filter_slope != previous.filter_slope)
+        {
+            self.filter_output.set(
+                LadderOutput::new(parameters.filter_mode, parameters.filter_slope),
+                self.smooth_frames,
+            );
+        }
+        if self.analog && parameters.filter_resonance != previous.filter_resonance {
+            self.filter_resonance
+                .set(parameters.filter_resonance, self.smooth_frames);
+        }
+        if self.analog && parameters.filter_drive_db != previous.filter_drive_db {
+            self.filter_drive.set(
+                10.0_f64.powf(parameters.filter_drive_db / 20.0),
+                self.smooth_frames,
+            );
+        }
+        if parameters.modulation != previous.modulation
+            && let Some(modulation) = &mut self.modulation
+        {
+            modulation.set(parameters.modulation, self.sample_rate, self.smooth_frames);
         }
         if parameters.gain_db != previous.gain_db {
             self.gain
@@ -435,9 +575,14 @@ impl PolySynth {
                 total: self.attack_frames,
             },
             level: 0.0,
+            mod_envelope: self.modulation.as_ref().map(|controls| Envelope::Attack {
+                frame: 0,
+                total: controls.attack_frames,
+            }),
+            mod_level: 0.0,
             filtered: 0.0,
             detuned_phase: 0.0,
-            ladder: Ladder::default(),
+            ladder: self.analog.then(|| Ladder::new(self.sample_rate)),
             last: 0.0,
         });
     }
@@ -499,6 +644,7 @@ impl PolySynth {
     }
 
     fn release_note(&mut self, note: u8, member: Option<usize>) {
+        let mod_release = self.mod_release_frames();
         let notes = match member {
             Some(index) => &mut self.members[index].notes,
             None => &mut self.notes,
@@ -527,7 +673,7 @@ impl PolySynth {
                 voice.pedal_held = true;
             } else {
                 self.order += 1;
-                voice.release(self.release_frames, self.order);
+                voice.release(self.release_frames, mod_release, self.order);
             }
         }
     }
@@ -560,6 +706,7 @@ impl PolySynth {
         }
         self.sustain_pedal = down;
         if !down {
+            let mod_release = self.mod_release_frames();
             for voice in self
                 .voices
                 .iter_mut()
@@ -568,7 +715,7 @@ impl PolySynth {
                 if voice.pedal_held {
                     voice.pedal_held = false;
                     self.order += 1;
-                    voice.release(self.release_frames, self.order);
+                    voice.release(self.release_frames, mod_release, self.order);
                 }
             }
         }
@@ -576,6 +723,7 @@ impl PolySynth {
 
     /// Releases all keys, honoring the sustain pedal and patch release time.
     pub fn all_notes_off(&mut self) {
+        let mod_release = self.mod_release_frames();
         for member in &mut self.members {
             member.notes.fill(NoteOrder::default());
         }
@@ -590,7 +738,7 @@ impl PolySynth {
                     voice.pedal_held = true;
                 } else {
                     self.order += 1;
-                    voice.release(self.release_frames, self.order);
+                    voice.release(self.release_frames, mod_release, self.order);
                 }
             }
         }
@@ -610,7 +758,7 @@ impl PolySynth {
         for slot in &mut self.voices {
             if let Some(voice) = &mut slot.voice {
                 voice.pedal_held = false;
-                voice.release(self.fade_frames, self.order);
+                voice.release(self.fade_frames, self.fade_frames, self.order);
             }
         }
     }
@@ -646,8 +794,14 @@ impl PolySynth {
 
     pub fn advance_silence(&mut self, frames: usize) {
         debug_assert!(!self.has_audio());
+        self.filter_output.advance(frames);
+        if let Some(modulation) = &mut self.modulation {
+            modulation.advance(frames);
+        }
         for ramp in [
             &mut self.filter,
+            &mut self.filter_resonance,
+            &mut self.filter_drive,
             &mut self.gain,
             &mut self.sustain,
             &mut self.saw_mix,
@@ -661,17 +815,33 @@ impl PolySynth {
     pub fn render(&mut self, output: &mut [f32]) {
         for sample in output {
             let filter = self.filter.tick();
+            let prepared_ladder = if self.analog {
+                Some((
+                    LadderFrame::new(
+                        filter,
+                        self.filter_resonance.tick(),
+                        self.filter_drive.tick(),
+                    ),
+                    self.filter_output.tick(),
+                ))
+            } else {
+                None
+            };
             let gain = self.gain.tick();
             let sustain = self.sustain.tick();
             let saw_mix = self.saw_mix.tick();
             let pitch_ratio = self.pitch_ratio.tick();
+            let modulation = self.modulation.as_mut().map(modulation::Controls::tick);
             let mut mixed = 0.0;
             for slot in &mut self.voices {
                 mixed += slot.tail.tick();
                 let Some(voice) = &mut slot.voice else {
                     continue;
                 };
-                if !voice.next_level(sustain, self.decay_frames) {
+                if !voice
+                    .envelope
+                    .next_level(&mut voice.level, sustain, self.decay_frames)
+                {
                     slot.voice = None;
                     continue;
                 }
@@ -685,34 +855,23 @@ impl PolySynth {
                     (pitch_ratio, filter, voice.velocity)
                 };
                 let velocity = velocity * voice.pressure_gain.tick();
-                let mut signal = 0.0;
-                if saw_mix < 1.0 {
-                    signal += (1.0 - saw_mix) * lookup(&self.tables.sine, voice.phase);
-                }
-                if saw_mix > 0.0 {
-                    let offset = voice.saw_table * TABLE_SIZE;
-                    signal += saw_mix
-                        * lookup(&self.tables.saw[offset..offset + TABLE_SIZE], voice.phase);
-                }
-                if self.analog {
-                    let offset = voice.saw_table * TABLE_SIZE;
-                    let oscillator_b = lookup(
-                        &self.tables.saw[offset..offset + TABLE_SIZE],
-                        voice.detuned_phase,
-                    );
-                    signal = 0.55 * signal + 0.45 * oscillator_b;
-                    voice.detuned_phase += (voice.step * pitch_ratio * 1.004_052).min(0.499_999);
-                    if voice.detuned_phase >= 1.0 {
-                        voice.detuned_phase -= 1.0;
+                let step = voice.step * pitch_ratio;
+                let (signal, filter) = if let Some(modulation) = &modulation {
+                    modulation.oscillate(voice, self.tables, step, saw_mix, filter)
+                } else {
+                    let signal = self.tables.oscillator(voice.phase, saw_mix, || {
+                        self.tables.saw(voice.phase, voice.saw_table)
+                    });
+                    voice.phase += step.min(0.499_999);
+                    if voice.phase >= 1.0 {
+                        voice.phase -= 1.0;
                     }
-                }
-                voice.phase += (voice.step * pitch_ratio).min(0.499_999);
-                if voice.phase >= 1.0 {
-                    voice.phase -= 1.0;
-                }
-                if self.analog {
-                    let filtered = voice.ladder.process(signal, filter);
-                    voice.last = (filtered * velocity * voice.level * 0.35).tanh() / 0.35;
+                    (signal, filter)
+                };
+                if let (Some(ladder), Some((frame, output))) = (&mut voice.ladder, &prepared_ladder)
+                {
+                    let filtered = ladder.process(signal, filter, frame, output);
+                    voice.last = saturate_voice(filtered * velocity * voice.level);
                 } else {
                     voice.filtered += filter * (signal - voice.filtered);
                     voice.last = voice.filtered * velocity * voice.level;
@@ -733,6 +892,12 @@ impl PolySynth {
 
     fn frames(sample_rate: f64, ms: f64) -> u32 {
         ((sample_rate * ms / 1_000.0).ceil() as u32).max(1)
+    }
+
+    fn mod_release_frames(&self) -> u32 {
+        self.modulation
+            .as_ref()
+            .map_or(self.release_frames, |modulation| modulation.release_frames)
     }
 
     fn filter_coefficient(sample_rate: f64, cutoff: f64, analog: bool) -> f64 {
@@ -866,6 +1031,181 @@ mod tests {
             ..parameters
         }));
         assert_eq!(synth.parameters(), parameters);
+    }
+
+    #[test]
+    fn filter_mode_and_slope_ramp_without_restarting_the_held_voice() {
+        use crate::midi::Message;
+
+        let mut synth = PolySynth::new_analog(48_000).unwrap();
+        synth.note_on(60, 100);
+        synth.render(&mut [0.0; 480]);
+        let note_id = synth.voices[0].voice.as_ref().unwrap().note_id;
+
+        synth.apply_midi(Message::ControlChange {
+            number: 12,
+            value: 63,
+        });
+        assert_eq!(synth.parameters().filter_slope, FilterSlope::Db12);
+        assert!(matches!(
+            synth.filter_output.output(),
+            LadderOutput::Weighted([0.0, 0.0, 0.0, 0.0, 1.0])
+        ));
+        synth.render(&mut [0.0; 240]);
+        let LadderOutput::Weighted(midway) = synth.filter_output.output() else {
+            panic!("slope should be crossfading");
+        };
+        assert!((midway[2] - 0.5).abs() < 1e-12);
+
+        synth.apply_midi(Message::ControlChange {
+            number: 13,
+            value: 43,
+        });
+        assert_eq!(synth.parameters().filter_mode, FilterMode::HighPass);
+        synth.apply_midi(Message::Midi2ControlChange {
+            number: 13,
+            value: 0xaa00_0000,
+        });
+        assert_eq!(synth.parameters().filter_mode, FilterMode::BandPass);
+
+        synth.apply_midi(Message::Midi2ControlChange {
+            number: 12,
+            value: 0x8000_0000,
+        });
+        assert_eq!(synth.parameters().filter_slope, FilterSlope::Db24);
+        assert!(
+            matches!(synth.filter_output.output(), LadderOutput::Weighted(weights) if weights == midway)
+        );
+        synth.render(&mut [0.0; 480]);
+        assert!(matches!(
+            synth.filter_output.output(),
+            LadderOutput::Weighted([0.0, 0.0, 4.0, -8.0, 4.0])
+        ));
+        assert_eq!(synth.voices[0].voice.as_ref().unwrap().note_id, note_id);
+    }
+
+    #[test]
+    fn modulation_envelope_is_independent_and_follows_the_pedal() {
+        let mut synth = PolySynth::new_analog(48_000).unwrap();
+        let mut patch = synth.parameters();
+        patch.release_ms = 100.0;
+        patch.modulation.envelope = ModulationEnvelope {
+            attack_ms: 20.0,
+            decay_ms: 80.0,
+            sustain: 0.5,
+            release_ms: 5.0,
+        };
+        patch.modulation.envelope_pitch_semitones = 12.0;
+        assert!(synth.set_parameters(patch));
+        synth.note_on(60, 100);
+        synth.render(&mut [0.0; 480]);
+        synth.note_on(64, 100);
+        synth.render(&mut [0.0; 480]);
+        assert_eq!(synth.voices[0].voice.as_ref().unwrap().mod_level, 1.0);
+        assert_eq!(synth.voices[1].voice.as_ref().unwrap().mod_level, 0.5);
+
+        synth.set_sustain_pedal(true);
+        synth.note_off(60);
+        synth.render(&mut [0.0; 240]);
+        assert!(synth.voices[0].voice.as_ref().unwrap().mod_level > 0.9);
+        synth.set_sustain_pedal(false);
+        synth.render(&mut [0.0; 240]);
+        let released = synth.voices[0].voice.as_ref().unwrap();
+        assert!(released.mod_envelope.is_none());
+        assert_eq!(released.mod_level, 0.0);
+        assert!(released.level > 0.0);
+        assert!(synth.voices[1].voice.as_ref().unwrap().mod_level > 0.9);
+    }
+
+    #[test]
+    fn linear_cross_fm_matches_phase_integral_and_runs_through_zero() {
+        for rate in [48_000, 384_000] {
+            let mut synth = PolySynth::new_analog(rate).unwrap();
+            let mut patch = synth.parameters();
+            patch.modulation.cross_fm_depth = 1.5;
+            assert!(synth.set_parameters(patch));
+            synth.advance_silence(rate as usize);
+            synth.note_on(69, 100);
+            let carrier = 440.0 / f64::from(rate);
+            let modulator = carrier * 1.004_052;
+            let mut previous = 0.0;
+            let mut reversed = false;
+            for frame in 1..=rate / 100 {
+                synth.render(&mut [0.0]);
+                let time = f64::from(frame);
+                let angle = std::f64::consts::TAU * modulator;
+                let expected =
+                    (time * carrier + 1.5 * carrier * (1.0 - (angle * time).cos()) / angle).fract();
+                let phase = synth.voices[0].voice.as_ref().unwrap().phase;
+                let error = (phase - expected).abs();
+                assert!(
+                    error.min(1.0 - error) < 2e-6,
+                    "{rate}/{frame}: phase error {error}"
+                );
+                let difference = phase - previous;
+                reversed |= (-0.5..0.0).contains(&difference);
+                previous = phase;
+            }
+            assert!(reversed);
+        }
+    }
+
+    #[test]
+    fn analog_filter_midi1_and_midi2_controls_stay_bounded_during_sweeps() {
+        use crate::midi::Message;
+        for rate in [44_100, 48_000, 96_000, 384_000] {
+            let mut synth = PolySynth::new_analog(rate).unwrap();
+            let mut patch = synth.parameters();
+            patch.waveform = Waveform::Saw;
+            assert!(synth.set_parameters(patch));
+            synth.apply_midi(Message::ControlChange {
+                number: 71,
+                value: 127,
+            });
+            synth.apply_midi(Message::Midi2ControlChange {
+                number: 3,
+                value: u32::MAX,
+            });
+            assert_eq!(synth.parameters().filter_resonance, 1.0);
+            assert_eq!(synth.parameters().filter_drive_db, 24.0);
+            for note in [36, 48, 55, 60, 64, 67, 69, 76] {
+                synth.note_on(note, 127);
+            }
+            let mut block = [0.0; 512];
+            for (index, value) in [0, 127, 24, 90, 12, 55, 127, 0].into_iter().enumerate() {
+                let fine_value = 0x9000_0019_u32 + u32::from(value);
+                synth.apply_midi(Message::Midi2ControlChange {
+                    number: 14,
+                    value: fine_value,
+                });
+                assert_eq!(
+                    synth.parameters().modulation.cross_fm_depth,
+                    2.0 * f64::from(fine_value) / f64::from(u32::MAX)
+                );
+                for number in [15, 48, 49, 50] {
+                    synth.apply_midi(Message::ControlChange { number, value });
+                }
+                synth.apply_midi(Message::ControlChange { number: 74, value });
+                synth.apply_midi(Message::ControlChange {
+                    number: 12,
+                    value: if index % 2 == 0 { 0 } else { 127 },
+                });
+                synth.apply_midi(Message::ControlChange {
+                    number: 13,
+                    value: [0, 64, 127][index % 3],
+                });
+                for _ in 0..rate.div_ceil(512 * 40) {
+                    synth.render(&mut block);
+                    assert!(
+                        block
+                            .iter()
+                            .all(|sample| sample.is_finite() && sample.abs() <= LIMIT)
+                    );
+                }
+            }
+            assert_eq!(synth.filter_resonance.value, 1.0);
+            assert_eq!(synth.filter_drive.value, 10.0_f64.powf(24.0 / 20.0));
+        }
     }
 
     #[test]

@@ -289,7 +289,7 @@ impl PercussionEngine {
         let rate_hz = f64::from(rate);
         let mut profile = model.profile();
         let timpani_head = (model == PercussionModel::Timpani
-            && revision == ModelRevision::BuiltinV2)
+            && revision != ModelRevision::BuiltinV1)
             .then(|| Head::new(rate_hz));
         if timpani_head.is_some() {
             profile.seconds = [0.19, 1.48, 1.08, 0.74, 0.54, 0.44, 0.33, 0.27];

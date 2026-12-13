@@ -4,6 +4,7 @@ use super::{Route, SoundOptions, StereoFrame, StereoFrame64};
 use raspberry_pi_synth::{
     PolySynth,
     audio::MixGate,
+    effects::CompressorSettings,
     instruments::InstrumentKind,
     midi::{ControlValue, MemberEvent, MemberExpression, Message, MpeZone, Transport},
     preset::{self, Patch},
@@ -75,6 +76,8 @@ impl RecordingTiming {
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct TrackSpec {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    compressor: Option<CompressorSettings>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     compressor_db: Option<f64>,
     channel: u8,
@@ -1294,7 +1297,12 @@ impl Groovebox {
                 rate,
                 patch,
                 SoundOptions {
-                    compressor_db: spec.compressor_db,
+                    compressor: spec.compressor.or_else(|| {
+                        spec.compressor_db.map(|threshold_db| CompressorSettings {
+                            threshold_db,
+                            ..CompressorSettings::default()
+                        })
+                    }),
                     instrument,
                     sampler_bank: bank.as_ref(),
                     ..SoundOptions::default()

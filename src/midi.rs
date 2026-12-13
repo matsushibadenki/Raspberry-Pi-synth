@@ -1,6 +1,6 @@
 //! MIDI performance messages and sample-positioned processing without a device backend.
 
-use crate::{Parameters, PolySynth, Waveform};
+use crate::{FilterMode, FilterSlope, Parameters, PolySynth, Waveform};
 
 /// Channel-independent MIDI clock and transport messages.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -323,6 +323,35 @@ impl PolySynth {
         let mut parameters = self.parameters();
         let unit = value.unit();
         match number {
+            3 if self.uses_ladder() => parameters.filter_drive_db = 24.0 * unit,
+            12 if self.uses_ladder() => {
+                parameters.filter_slope = if value.is_on() {
+                    FilterSlope::Db24
+                } else {
+                    FilterSlope::Db12
+                };
+            }
+            13 if self.uses_ladder() => {
+                parameters.filter_mode = match value.selector() {
+                    0..=42 => FilterMode::LowPass,
+                    43..=84 => FilterMode::HighPass,
+                    _ => FilterMode::BandPass,
+                };
+            }
+            14 if self.uses_ladder() => parameters.modulation.cross_fm_depth = 2.0 * unit,
+            15 if self.uses_ladder() => {
+                parameters.modulation.oscillator_b_semitones = 24.0 * value.bipolar();
+            }
+            48 if self.uses_ladder() => {
+                parameters.modulation.envelope_pitch_semitones = 24.0 * value.bipolar();
+            }
+            49 if self.uses_ladder() => {
+                parameters.modulation.envelope_cutoff_octaves = 8.0 * value.bipolar();
+            }
+            50 if self.uses_ladder() => {
+                parameters.modulation.oscillator_cutoff_octaves = 4.0 * value.bipolar();
+            }
+            71 if self.uses_ladder() => parameters.filter_resonance = unit,
             7 => parameters.gain_db = -60.0 + 60.0 * unit,
             70 => {
                 parameters.waveform = if !value.is_on() {

@@ -4,6 +4,8 @@
 
 物理モデリング / Physical modeling / 物理建模 · [日本語](#物理モデリングの深化) · [English](#physical-modeling-refinement) · [简体中文](#物理建模深化)
 
+Vophex · [日本語](#vophex-ボコーダー向けライブラリ) · [English](#vophex-vocoder-libraries) · [简体中文](#vophex-声码器库)
+
 ## 日本語
 
 機能の実装は第92段階まで完了。追加したストリーミング、演奏用入出力、プレッシャーの設定は下表を参照。Pi 5 実機での測定と実録音による校正は保留。
@@ -31,6 +33,8 @@
 | 🟢 [Done] | 16. MIDI 2.0 の第3段階 | UMP ルートごとにボイス、CC、ピッチベンド、バンク／プログラムと出力処理を独立させ、共通のステレオ出力に合成する。 |
 | 🟢 [Done] | 17. MIDI 2.0 の第4段階 | `--list-devices` に UMP エンドポイント、対応プロトコル、Function Block、有効なグループを表示する。演奏中の UMP 再接続は MIDI ワーカーで行う。 |
 | 🟢 [Done] | 18. 音源・エフェクトの移植 | Piano F1、Spectral、Strings の DSP と、Synth を参考にしたアナログ音源・コーラス・FDN リバーブを ALSA 経路に接続する。 [起動方法](instruments.md) |
+| 🟢 [Done] | アナログラダーフィルター | 非線形のゼロ遅延帰還、レゾナンスとドライブ、96 kHz以下での2倍オーバーサンプリングに対応。MIDI CC12・13とプリセットで傾斜とローパス・ハイパス・バンドパスを切り替える。 [Analog ladder filter](instruments.md#analog-ladder-filter) |
+| 🟢 [Done] | アナログ音源のポリ・モジュレーション | ボイス別ADSRで音程とカットオフを変調し、Osc Bの正弦成分から線形クロスFMとカットオフ変調を適用する。MIDIとプリセットに対応。 [操作ガイド](instruments.md#analog-modulation) |
 | ⭕️ [Pending] | 移植音源の実機検証 | Pi 5 で音色を比較し、48 kHz と384 kHz の発音数、xrun、CPU 負荷を測定する。 |
 | 🟢 [Done] | 19. Synth のエフェクトとパッチグラフ | リング変調、ルーパー、追加ディレイと、起動時に検証・準備するパッチグラフを384 kHz対応の ALSA 経路に接続する。 [使用方法](effects-graph.md) |
 | 🟢 [Done] | 20. エフェクトグラフの演奏中切り替え | 別スレッドで新しいグラフを準備し、成功時のみ PCM ブロック境界で全ルートを切り替える。 [使用方法](effects-graph.md) |
@@ -123,7 +127,29 @@
 | ⭕️ [Pending] | Property Exchange の実機検証 | MIDI 1.0／UMP 機器の分割応答と演奏時の影響を確認する。 |
 | 🟢 [Done] | MIDI 2.0プレッシャー | 基本・アナログ音源が32ビットのポリ／チャンネルプレッシャーを平滑化して反映。 [対象音源](instruments.md) |
 | 🟢 [Done] | I²S DACと追加エフェクト | ALSAに登録されたI²S DACのペア数別形式照会と出力、左右連動コンプレッサーを実装。 [起動例](performance-io.md) |
+| 🟢 [Done] | ステレオコンプレッサー | dB領域で平滑化するフィードフォワード圧縮、ソフトニー、ピーク／RMS検出、サイドチェーンHPF、パラレルミックスに対応。 [設定](performance-io.md#stereo-compressor) |
+| 🟢 [Done] | ノイズ抑制 | 8〜384 kHzのRustストリーミング処理とWAV出力。自動推定と背景音の事前学習に対応。 [操作](noise-suppression.md) |
 | ⭕️ [Pending] | 拡張機器の実機確認 | 実機入手後にI²S・分離出力、CV/Gateの電圧、センサー、RTP／BLE MIDI・OSC、MIDI 2.0機器間のプレッシャーとストリーミング中の欠落フレームを確認する。 |
+
+### Vophex ボコーダー向けライブラリ
+
+Vophex向けに、音声などのモジュレーターの帯域別エンベロープで、シンセなどのキャリアを変調するRustライブラリを整備する。まずWAV入力で動作を固め、演奏経路に接続する。 [フィルターバンク方式の参考](https://cycling74.com/tutorials/a-basic-vocoder-tutorial-part-2)
+
+| 進捗 | 実装順 | 完了条件 |
+| --- | --- | --- |
+| 🟢 [Done] | 1. フィルターバンクとエンベロープ検出 | 中心周波数・帯域幅を指定できるフィルターバンクと、時定数を指定できるエンベロープ検出を実装。48／384 kHzで中心ゲイン、半電力帯域幅、アタックとリリースを確認。 |
+| 🟢 [Done] | 2. ボコーダーDSP | 既定16帯域で、音声とステレオキャリアを変調・再合成。入力レベル、ウェット／ドライ、無声音を補う帯域制限ノイズを調整できる。 [WAVコマンドとRust API](vocoder.md) |
+| 🟢 [Done] | 3. 入出力と演奏経路への接続 | マイクまたはループWAVをモジュレーター、選択したライブMIDIルートをキャリアに指定できる。別スレッドで読み込みとレート変換を行い、有界バッファで入力を同期する。マイクのクロック差補正とMIDI CCによるウェット比率の平滑化に対応。 [起動例と検証](vocoder.md#ライブ演奏--live-performance--实时演奏) |
+| 🟢 [Done] | 3. 384 kHzの描画と入力復帰 | フィルター処理から再合成までを帯域ごとにまとめ、入力キューをまとめて読み出す。入力の中断・復帰を平滑化し、384 kHzのソフトウェア測定で描画時間のp95、最大値、PCM周期の超過回数を記録する。 [測定手順](vocoder.md#オフライン検証--offline-verification--离线验证) |
+| 🟢 [Done] | 3. 384 kHzの負荷切り分け | ARM64 Dockerでアナログ8音と連続CCを使い、Vophexの有無と入力方式ごとにCPU時間・実経過時間を比較する。キャリア音源のラダーと出力飽和を軽量化した。 [測定手順](vocoder.md#描画時間の切り分け--render-profiling--渲染时间分析) |
+| 🟢 [Done] | 3. マイク入力とクロック補正の計測 | 入力キューと±1,200 ppmのクロック補正のCPU時間を分離して測る。読み出しと補間の処理をまとめ、MIDIの分割点をまたいで位相とフェードを引き継ぐ。 [測定手順](vocoder.md#描画時間の切り分け--render-profiling--渲染时间分析) |
+| 🟢 [Done] | 3. 既定の1024フレームの処理内訳 | MIDI・音源・VophexのCPU時間を測り、区間計測を外した描画時間と固定の整数演算を対照に使う。共通のラダー係数はサンプルごとに準備してボイス間で再利用する。 [測定手順](vocoder.md#1024フレームの処理内訳--1024-frame-stage-timing--1024-帧处理分项) |
+| 🟢 [Done] | 3. 周期超過ブロックの記録 | MIDI・音源・VophexのCPU時間と実経過時間をブロック単位で出力し、固定演算のばらつきとゲストのスケジューリング情報を対照にする。変調が無効なアナログ音源のオシレーターを軽量化した。 [測定と記録](vocoder.md#周期超過ブロックの記録--per-block-deadline-trace--逐块超时记录) |
+| 🟢 [Done] | 3. ゲストの実行待ちの切り分け | 周期超過に実行キュー待ちの差分を記録し、同じCPUでの競合あり・なしを比較した。音源のラダーフィルターはフィードバック計算に使った値を4段の出力計算に再利用する。 [較正手順と測定](vocoder.md#ゲストの実行待ちの切り分け--guest-scheduling-attribution--客户机调度分析) |
+| 🟢 [Done] | 3. 実行待ち0の超過の調査 | 音源とVophexの短区間を記録し、固定演算の16区間と照合する。音源のラダーは非線形フィードバック補正の分母を整理し、各反復の除算を減らした。 [区間別測定](vocoder.md#実行待ち0の短区間--short-spans-with-zero-run-queue-wait--零运行队列等待的短区间) |
+| 🟢 [Done] | 3. 低負荷な描画計測 | 区間の実経過時間を集計し、CPU時間はブロックごとに取る計測モードを追加した。区間計測なし・低負荷・詳細を全6順序で描画と固定演算に適用し、計測コストと超過の集中を比較した。 [計測負荷の比較](vocoder.md#計測負荷の比較--profiler-overhead--计时开销) |
+| 🟢 [Done] | 4. 実機測定の準備 | モニターAPIで対象ルートの入力準備状態、バッファ量、不足回数、マイク取り込みxrun、転送キューの超過回数を確認できる。 [モニターの使い方](vocoder.md#モニター--monitoring--监控) |
+| ⭕️ [Pending] | 4. Pi 5の実機検証 | 48／384 kHzでマイク入力から音声出力までの遅延、取り込み・再生xrun、CPU負荷、MIDI破棄を測る。 |
 
 ### 物理モデリングの深化
 
@@ -133,7 +159,8 @@
 | --- | --- | --- |
 | 🟢 [Done] | 91. 音色と奏法の比較基盤 | 既存DSPをタイムスタンプ付きMIDIイベントで描画する `instrument-lab` を追加。版付き設定と固定シードを使い、ドライWAVと音程・起音・部分音のレベルと減衰を比較できる。先行4楽器の基準設定を同梱。 [使い方](instrument-lab.md) |
 | 🟢 [Done] | 92. 4楽器で改良を先行 | ヴァイオリンの摩擦と駒、クラリネットのリードとレジスター孔、トランペットの唇とマウスピース、ティンパニの打撃と膜を改良。同じMIDIフレーズで新旧を48／384 kHzで比較した。 [測定結果](instrument-lab.md#第92段階の比較--stage-92-comparison--第-92-阶段对比) |
-| 🟠 [Next] | 93. 楽器別プロファイルと奏法 | 下表のモデルを順次追加し、弦・管・膜などの係数を起動時に検証・準備する。音符内の連続操作は既存MIDI経路から渡し、対応するMPE／MIDI 2.0のノート単位のデータを活用する。現在のMIDI CCと音域を既定で保ち、弓返し、管のレジスター遷移、ロールで振動の状態を引き継ぐ。 |
+| 🟢 [Done] | 93. 独奏弦の弓と駒 | 4楽器に個別の駒の反射と弓の摩擦を設定し、CC2・4・5を共通化。MIDI 1.0／2.0のポリフォニック・プレッシャーで発音中の弦ごとに弓圧を操作する。 |
+| 🟠 [Next] | 93. 楽器別プロファイルと奏法 | 下表の残りのモデルを順次追加し、弦・管・膜などの係数を起動時に検証・準備する。既存MIDI経路から対応するMPE／MIDI 2.0のノート単位のデータを活用する。現在のMIDI CCと音域を既定で保ち、管のレジスター遷移やロールで振動の状態を引き継ぐ。 |
 | 🔴 [Later] | 94. 384 kHz向けの処理量と空間表現 | ライブ用はモード数・反復回数・バッファ量に上限を設ける。重い膜・板や放射の計算はオフラインで行い、ライブでは低次元モデルとして利用する。制御レートの補間とDSPの内部レートを検討し、エイリアシング、遅延、音色差を比較する。物理モデルの放射・マイク位置・弦セクションの個体差はドライ音源の比較後に追加する。 |
 | 🔴 [Later] | 95. オーケストラの楽器追加 | ピッコロ、イングリッシュホルン、バスクラリネット、コントラファゴットに専用の管・音孔設定を作る。ハープの弦・響板・ペダル、マリンバとヴィブラフォンの音板・共鳴管、トライアングルとタムタムの金属共鳴を追加する。楽器ごとに音域、奏法、比較用フレーズをそろえる。 |
 | ⭕️ [Pending] | 実録音を使った校正 | 参照音源がそろったら、調整用と評価用のテイクを分ける。音域と強弱ごとに指標と許容範囲を決め、旧モデルとの測定値を比較し、音量をそろえた試聴で奏法の違いを確認する。 |
@@ -200,6 +227,8 @@ Software stages 1–92 are implemented. The rows below also cover streaming, per
 | 🟢 [Done] | 16. MIDI 2.0 phase 3 | Keeps voices, CC, pitch bend, bank/program selection, and output processing independent per UMP route before the stereo mix. |
 | 🟢 [Done] | 17. MIDI 2.0 phase 4 | Lists UMP endpoints, supported protocols, Function Blocks, and active groups with `--list-devices`. The MIDI worker handles UMP reconnection during playback. |
 | 🟢 [Done] | 18. Instrument and effect ports | Connect the Piano F1, Spectral, and Strings engines and the Synth-derived analog engine, chorus, and FDN reverb to ALSA. [Usage](instruments.md) |
+| 🟢 [Done] | Analog ladder filter | The analog synth supports nonlinear zero-delay feedback, resonance and drive, and 2× oversampling through 96 kHz. Select the slope and low-pass, high-pass or band-pass mode with MIDI CC12 and CC13 or a preset. [Analog ladder filter](instruments.md#analog-ladder-filter) |
+| 🟢 [Done] | Analog poly modulation | Apply a per-voice ADSR to pitch and cutoff. Use Osc B's sine component for linear cross-FM and cutoff modulation. Includes MIDI controls and presets. [Controls](instruments.md#analog-modulation) |
 | ⭕️ [Pending] | Instrument validation on Pi 5 | Compare the sound and measure polyphony, xruns, and CPU load at 48 and 384 kHz. |
 | 🟢 [Done] | 19. Synth effects and patch graph | Connect ring modulation, the looper, additional delay modes and the startup-compiled patch graph to the 384 kHz ALSA path. [Usage](effects-graph.md) |
 | 🟢 [Done] | 20. Live effects graph reload | Prepare new graphs on a worker and switch all routes at a PCM block boundary after successful preparation. [Usage](effects-graph.md) |
@@ -292,7 +321,29 @@ Software stages 1–92 are implemented. The rows below also cover streaming, per
 | ⭕️ [Pending] | Property Exchange device validation | Confirm chunked replies and playback impact with MIDI 1.0 and UMP devices. |
 | 🟢 [Done] | MIDI 2.0 pressure | Smooth 32-bit polyphonic key and channel pressure on the basic and analog engines. [Instruments](instruments.md) |
 | 🟢 [Done] | I²S DAC and additional effects | Probe and play ALSA-registered I²S DACs at the selected channel count. Apply a stereo-linked compressor per route. [Usage](performance-io.md) |
+| 🟢 [Done] | Stereo compressor | Feed-forward dynamics with dB-domain smoothing, soft knee, peak or RMS detection, a sidechain high-pass filter and parallel mix. [Settings](performance-io.md#stereo-compressor) |
+| 🟢 [Done] | Noise suppression | Rust streaming engine and WAV processor for 8–384 kHz, with adaptive or calibrated noise profiles. [Usage](noise-suppression.md) |
 | ⭕️ [Pending] | Expansion hardware and interoperability | Verify I²S and discrete outputs, CV/Gate voltages, sensors, RTP/BLE MIDI and OSC performance, MIDI 2.0 pressure across devices, and missing stream frames on the Pi. |
+
+### Vophex vocoder libraries
+
+Build Rust libraries for Vophex that use the band envelopes of a modulator, such as voice, to shape a carrier, such as a synth. Verify the effect with WAV inputs before connecting it to live performance. [Filter-bank vocoder reference](https://cycling74.com/tutorials/a-basic-vocoder-tutorial-part-2)
+
+| Status | Implementation order | Acceptance criteria |
+| --- | --- | --- |
+| 🟢 [Done] | 1. Filter bank and envelope followers | Reusable band-pass filters support configurable center frequencies and bandwidths. Envelope followers support adjustable time constants. Verify center gain, half-power bandwidth, attack and release at 48 and 384 kHz. |
+| 🟢 [Done] | 2. Vocoder DSP | Apply voice band envelopes to a stereo carrier with 16 bands by default. Expose input levels, wet/dry mix and band-limited noise for unvoiced sounds. [WAV command and Rust API](vocoder.md) |
+| 🟢 [Done] | 3. Live audio routing | Use a microphone or looping WAV as the modulator and a selected live MIDI route as the carrier. Workers read and resample the input and pass it through a bounded buffer. Microphone clock drift is corrected and MIDI CC wet-mix changes are smoothed. [Usage and verification](vocoder.md#ライブ演奏--live-performance--实时演奏) |
+| 🟢 [Done] | 3. 384 kHz rendering and input recovery | Filter and resynthesize each band in one pass, read input in batches and smooth input loss and recovery. The 384 kHz software benchmark reports p95 and maximum render time and counts blocks that exceed the PCM period. [Benchmark procedure](vocoder.md#オフライン検証--offline-verification--离线验证) |
+| 🟢 [Done] | 3. Profile the 384 kHz workload | Compare CPU time and elapsed time for eight analog voices and continuous CC in ARM64 Docker, with and without Vophex and across input modes. Reduce the cost of the carrier's ladder and output saturation. [Benchmark procedure](vocoder.md#描画時間の切り分け--render-profiling--渲染时间分析) |
+| 🟢 [Done] | 3. Profile microphone input and clock correction | Time FIFO reads and ±1,200 ppm clock correction separately. Batch reads and interpolation, carrying phase and fade state across MIDI event boundaries. [Benchmark procedure](vocoder.md#描画時間の切り分け--render-profiling--渲染时间分析) |
+| 🟢 [Done] | 3. Profile the default 1024-frame period | Measure MIDI, instrument and Vophex CPU time alongside whole renders with stage timing disabled and a fixed integer workload. Prepare shared ladder coefficients each sample and reuse them across voices. [Benchmark procedure](vocoder.md#1024フレームの処理内訳--1024-frame-stage-timing--1024-帧处理分项) |
+| 🟢 [Done] | 3. Trace missed blocks | Record MIDI, instrument and Vophex CPU and wall time per missed block alongside fixed-work timing and guest scheduling counters. Simplify the analog oscillator path at zero modulation. [Benchmark and trace](vocoder.md#周期超過ブロックの記録--per-block-deadline-trace--逐块超时记录) |
+| 🟢 [Done] | 3. Attribute guest scheduling delays | Record per-miss run-queue wait and compare runs with and without a contender on the same CPU. Reuse feedback intermediates to compute all four ladder taps. [Calibration and benchmark](vocoder.md#ゲストの実行待ちの切り分け--guest-scheduling-attribution--客户机调度分析) |
+| 🟢 [Done] | 3. Analyze misses with zero run-queue wait | Trace short instrument and Vophex spans and compare them with 16 fixed-work spans. Combine the denominators in the ladder's nonlinear feedback correction to reduce divisions per iteration. [Span benchmark](vocoder.md#実行待ち0の短区間--short-spans-with-zero-run-queue-wait--零运行队列等待的短区间) |
+| 🟢 [Done] | 3. Lower-overhead render profiling | Aggregate wall time per stage and take CPU time once per block. Compare disabled, wall-only and detailed modes in all six orders using audio and fixed work. [Profiler overhead](vocoder.md#計測負荷の比較--profiler-overhead--计时开销) |
+| 🟢 [Done] | 4. Hardware measurement preparation | The monitor API exposes input readiness, buffer occupancy, underflows, microphone capture xruns and capture queue overruns for the selected route. [Monitoring](vocoder.md#モニター--monitoring--监控) |
+| ⭕️ [Pending] | 4. Pi 5 validation | Measure microphone-to-output latency, capture and playback xruns, CPU load and MIDI discards at 48 and 384 kHz. |
 
 ### Physical modeling refinement
 
@@ -302,7 +353,8 @@ Use stages 40–44 as the baseline. Stage 91 builds a comparison workflow and st
 | --- | --- | --- |
 | 🟢 [Done] | 91. Timbre and articulation comparisons | Added `instrument-lab` for timed MIDI rendering through the existing DSP. Versioned settings and fixed seeds reproduce dry WAVs. Compare pitch, attack, partial levels and decay. Example cases cover four pilot instruments. [Usage](instrument-lab.md) |
 | 🟢 [Done] | 92. Four pilot instruments | Refined violin bow and bridge, clarinet reed and register vent, trumpet lip and mouthpiece, and timpani strike and head. Compared both revisions with identical MIDI phrases at 48 and 384 kHz. [Measurements](instrument-lab.md#第92段階の比較--stage-92-comparison--第-92-阶段对比) |
-| 🟠 [Next] | 93. Instrument profiles and articulations | Add the models below in order of priority. Validate and prepare string, bore and membrane coefficients at startup. Use the existing MIDI path for continuous gestures and supported MPE and MIDI 2.0 per-note data. Keep current MIDI CCs and ranges as defaults. Carry vibration state through bow reversals, register changes and rolls. |
+| 🟢 [Done] | 93. Solo-string bow and bridge | Give the four instruments separate bridge reflection and bow friction profiles with shared CC2, CC4 and CC5 controls. MIDI 1.0 and 2.0 polyphonic pressure adjusts the bow force on each held note. |
+| 🟠 [Next] | 93. Instrument profiles and articulations | Add the remaining models below in order of priority. Validate and prepare string, bore and membrane coefficients at startup. Use supported MPE and MIDI 2.0 per-note data through the existing MIDI path. Keep current MIDI CCs and ranges as defaults. Carry vibration state through register changes and rolls. |
 | 🔴 [Later] | 94. Processing budget and spatial sound at 384 kHz | Cap mode counts, solver iterations and buffer sizes for live use. Compute expensive membrane, plate and radiation models offline and use reduced-order models live. Compare control interpolation and internal DSP rates for aliasing, latency and timbre. Add radiation, microphone perspective and player variation in sections after comparing dry renders. |
 | 🔴 [Later] | 95. Extend orchestral coverage | Add dedicated bore and tone-hole profiles for piccolo, English horn, bass clarinet and contrabassoon. Model harp strings, soundboard and pedals, marimba and vibraphone bars and resonators, and triangle and tam-tam metal resonances. Define ranges, articulations and comparison phrases per instrument. |
 | ⭕️ [Pending] | Calibration with recordings | Split reference takes into fitting and evaluation sets when the material is available. Set metrics and tolerances by register and dynamics, compare measurements against the baseline and use level-matched listening to assess articulations. |
@@ -369,6 +421,8 @@ Research on excitation, resonances and acoustic measurements. [Bowed-string fric
 | 🟢 [Done] | 16. MIDI 2.0 第三阶段 | 各 UMP 路由独立处理发音、CC、弯音、音色库／程序选择与输出，最终统一混音。 |
 | 🟢 [Done] | 17. MIDI 2.0 第四阶段 | 使用 `--list-devices` 查看 UMP 端点、支持的协议、功能块和有效组。播放期间由 MIDI 工作线程负责 UMP 重连。 |
 | 🟢 [Done] | 18. 移植音源与效果 | 将 Piano F1、Spectral、Strings 音源，以及参考 Synth 的模拟音源、合唱和 FDN 混响接入 ALSA。 [使用说明](instruments.md) |
+| 🟢 [Done] | 模拟梯形滤波器 | 支持非线性零延迟反馈、共振与驱动，并在 96 kHz 及以下使用 2 倍过采样。可通过 MIDI CC12、CC13 或预设选择斜率及低通、高通或带通模式。 [Analog ladder filter](instruments.md#analog-ladder-filter) |
+| 🟢 [Done] | 模拟音源复音调制 | 各声部使用独立 ADSR 调制音高与截止频率。振荡器 B 的正弦分量用于线性交叉调频及截止频率调制。支持 MIDI 控制与预设。 [操作](instruments.md#analog-modulation) |
 | ⭕️ [Pending] | 在 Pi 5 上验证音源 | 对比音色并测量 48 kHz 与 384 kHz 下的复音数、xrun 和 CPU 负荷。 |
 | 🟢 [Done] | 19. Synth 效果与连接图 | 将环形调制、循环录音、更多延迟模式及启动时编译的连接图接入 384 kHz ALSA 路径。 [使用说明](effects-graph.md) |
 | 🟢 [Done] | 20. 实时重载效果连接图 | 在工作线程准备新图，成功后在 PCM 块边界切换所有路由。 [使用说明](effects-graph.md) |
@@ -461,7 +515,29 @@ Research on excitation, resonances and acoustic measurements. [Bowed-string fric
 | ⭕️ [Pending] | Property Exchange 实机验证 | 验证 MIDI 1.0／UMP 设备的分块响应及查询对播放的影响。 |
 | 🟢 [Done] | MIDI 2.0 压力 | 基础与模拟音源支持平滑的 32 位复音按键压力及通道压力控制。 [音源](instruments.md) |
 | 🟢 [Done] | I²S DAC 与新增效果 | 按通道数查询并播放 ALSA 已注册的 I²S DAC，可按路由启用立体声联动压缩。 [示例](performance-io.md) |
+| 🟢 [Done] | 立体声压缩器 | 前馈压缩支持分贝域平滑、软拐点、峰值与 RMS 检测、侧链高通和并行混合。 [设置](performance-io.md#stereo-compressor) |
+| 🟢 [Done] | 降噪 | Rust 流式引擎与 WAV 处理工具支持 8–384 kHz，可自适应估计或学习背景噪声。 [操作](noise-suppression.md) |
 | ⭕️ [Pending] | 扩展设备与互操作实测 | 使用实机确认 I²S 和独立输出、CV/Gate 电压、传感器、RTP/BLE MIDI 与 OSC、跨设备 MIDI 2.0 压力及流式播放缺失帧。 |
+
+### Vophex 声码器库
+
+为 Vophex 开发 Rust 库，用人声等调制信号的各频带包络调制合成器等载波。先用 WAV 输入验证效果，再接入实时演奏通路。 [滤波器组声码器参考](https://cycling74.com/tutorials/a-basic-vocoder-tutorial-part-2)
+
+| 进度 | 实现顺序 | 验收条件 |
+| --- | --- | --- |
+| 🟢 [Done] | 1. 滤波器组与包络检测 | 实现可配置中心频率和带宽的带通滤波器组，以及时间常数可调的包络跟随器。在 48／384 kHz 验证中心增益、半功率带宽、启动和释放时间。 |
+| 🟢 [Done] | 2. 声码器 DSP | 默认用 16 个频带将人声包络施加到立体声载波。支持调整输入电平、干湿混合及补充清音的限带噪声。 [WAV 命令与 Rust API](vocoder.md) |
+| 🟢 [Done] | 3. 实时音频路由 | 使用麦克风或循环 WAV 作为调制信号，并选定实时 MIDI 路由作为载波。独立线程读取并重采样，通过有界缓冲区传入播放通路。支持麦克风时钟漂移校正和 MIDI CC 湿声比例平滑。 [使用与验证](vocoder.md#ライブ演奏--live-performance--实时演奏) |
+| 🟢 [Done] | 3. 384 kHz 渲染与输入恢复 | 每个频带一次完成滤波及重合成，批量读取输入，平滑处理输入中断和恢复。384 kHz 软件基准记录渲染时间的 p95、最大值和超过 PCM 周期的次数。 [基准测试步骤](vocoder.md#オフライン検証--offline-verification--离线验证) |
+| 🟢 [Done] | 3. 分析 384 kHz 负载 | 在 ARM64 Docker 中使用八个模拟声部和连续 CC，比较启用 Vophex 前后及不同输入模式的 CPU 时间和实际经过时间。降低载波音源梯形滤波与输出饱和的开销。 [基准测试步骤](vocoder.md#描画時間の切り分け--render-profiling--渲染时间分析) |
+| 🟢 [Done] | 3. 分析麦克风输入与时钟校正 | 分开测量队列读取和 ±1,200 ppm 时钟校正的 CPU 时间。批量读取和插值，跨 MIDI 事件边界保留相位及淡入淡出状态。 [基准测试步骤](vocoder.md#描画時間の切り分け--render-profiling--渲染时间分析) |
+| 🟢 [Done] | 3. 分析默认的 1024 帧周期 | 分别测量 MIDI、音源和 Vophex 的 CPU 时间，同时测量关闭分项计时的完整渲染及固定整数运算。逐采样准备共享梯形滤波系数，供各声部复用。 [基准测试步骤](vocoder.md#1024フレームの処理内訳--1024-frame-stage-timing--1024-帧处理分项) |
+| 🟢 [Done] | 3. 记录超时音频块 | 逐块记录 MIDI、音源和 Vophex 的 CPU 时间及实际经过时间，并对照固定运算耗时和客户机调度计数。精简模拟音源在零调制时的振荡器处理。 [基准测试与记录](vocoder.md#周期超過ブロックの記録--per-block-deadline-trace--逐块超时记录) |
+| 🟢 [Done] | 3. 分析客户机运行等待 | 记录每个超时块的运行队列等待时间，对比同核竞争前后的测量结果。复用反馈计算的中间值，生成梯形滤波器的四级输出。 [校准与基准测试](vocoder.md#ゲストの実行待ちの切り分け--guest-scheduling-attribution--客户机调度分析) |
+| 🟢 [Done] | 3. 分析运行队列等待为零的超时 | 记录音源与 Vophex 短区间，并与 16 个固定运算区间对照。合并梯形滤波器非线性反馈校正的分母，减少每次迭代的除法。 [区间基准测试](vocoder.md#実行待ち0の短区間--short-spans-with-zero-run-queue-wait--零运行队列等待的短区间) |
+| 🟢 [Done] | 3. 降低渲染计时开销 | 汇总各阶段实际经过时间，按块测量 CPU 时间。对渲染与固定运算按六种顺序比较关闭分项计时、低开销和详细模式。 [计时开销比较](vocoder.md#計測負荷の比較--profiler-overhead--计时开销) |
+| 🟢 [Done] | 4. 实机测量准备 | 监控 API 提供目标路由的输入就绪状态、缓冲量、欠载次数、麦克风采集 xrun 和传输队列溢出次数。 [监控用法](vocoder.md#モニター--monitoring--监控) |
+| ⭕️ [Pending] | 4. Pi 5 实机验证 | 在 48／384 kHz 测量麦克风到输出的延迟、采集与播放 xrun、CPU 负载及 MIDI 丢弃数。 |
 
 ### 物理建模深化
 
@@ -471,7 +547,8 @@ Research on excitation, resonances and acoustic measurements. [Bowed-string fric
 | --- | --- | --- |
 | 🟢 [Done] | 91. 音色与奏法对比 | 新增 `instrument-lab`，可通过现有 DSP 渲染带时间戳的 MIDI 序列。带版本的设置和固定种子可生成可复现的干声 WAV，支持对比音高、起音、分音电平和衰减，并提供四种先行乐器的案例。 [使用方法](instrument-lab.md) |
 | 🟢 [Done] | 92. 四种乐器先行 | 改进小提琴的弓弦摩擦和琴桥、单簧管簧片与泛音孔、小号唇振和号嘴、定音鼓打击与鼓膜。以相同 MIDI 乐句在 48 与 384 kHz 对比新旧模型。 [测量结果](instrument-lab.md#第92段階の比較--stage-92-comparison--第-92-阶段对比) |
-| 🟠 [Next] | 93. 乐器声学参数与奏法 | 按优先级加入下表模型，启动时验证并准备弦、管体和鼓膜系数。连续演奏动作沿用现有 MIDI 路径，并利用受支持的 MPE 和 MIDI 2.0 逐音符数据。默认沿用目前的 MIDI CC 和音域，换弓、换音区和滚奏时保留振动状态。 |
+| 🟢 [Done] | 93. 独奏弦乐的琴弓与琴桥 | 四种乐器采用各自的琴桥反射与弓弦摩擦配置，并共用 CC2、CC4、CC5。MIDI 1.0 和 2.0 复音触后可单独调整每个按住音符的弓压。 |
+| 🟠 [Next] | 93. 乐器声学参数与奏法 | 按优先级加入下表中其余模型，启动时验证并准备弦、管体和鼓膜系数。沿用现有 MIDI 路径处理受支持的 MPE 和 MIDI 2.0 逐音符数据。默认沿用目前的 MIDI CC 和音域，换音区和滚奏时保留振动状态。 |
 | 🔴 [Later] | 94. 384 kHz 运算预算与空间音色 | 限制实时模式的模态数、迭代次数和缓冲区大小。鼓膜、金属板和辐射的重型计算放在离线阶段，实时采用降阶模型。比较控制插值和内部 DSP 采样率对混叠、延迟和音色的影响。完成干声对比后加入辐射、麦克风位置和乐手个体差异。 |
 | 🔴 [Later] | 95. 扩大管弦乐器覆盖 | 为短笛、英国管、低音单簧管和倍低音巴松建立专用管体和音孔参数。加入竖琴的琴弦、音板和踏板，马林巴与颤音琴的音板与共鸣管，以及三角铁和锣的金属共鸣。为每种乐器定义音域、奏法和对比乐句。 |
 | ⭕️ [Pending] | 使用实录校准 | 取得参考素材后，将录音划分为拟合和评估两组。按音区与力度设定指标和容差，对比新旧模型的测量值，并在音量匹配的条件下听辨奏法。 |

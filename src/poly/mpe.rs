@@ -214,7 +214,7 @@ impl PolySynth {
                 if leaving {
                     self.order += 1;
                     voice.pedal_held = false;
-                    voice.release(self.fade_frames, self.order);
+                    voice.release(self.fade_frames, self.fade_frames, self.order);
                 }
             }
             if old == 0 || count == 0 {
@@ -336,6 +336,7 @@ impl PolySynth {
             }
             MemberEvent::AllNotesOff | MemberEvent::AllSoundOff => {
                 member.notes.fill(NoteOrder::default());
+                let mod_release = self.mod_release_frames();
                 for slot in &mut self.voices {
                     let Some(voice) = &mut slot.voice else {
                         continue;
@@ -354,7 +355,7 @@ impl PolySynth {
                             voice.pedal_held = true;
                         } else {
                             self.order += 1;
-                            voice.release(self.release_frames, self.order);
+                            voice.release(self.release_frames, mod_release, self.order);
                         }
                     }
                 }

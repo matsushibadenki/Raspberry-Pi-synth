@@ -347,7 +347,7 @@ impl WindEngine {
         let mut bore = model.bore();
         let rate_hz = f64::from(rate);
         let mut resonance_hz = 0.0;
-        if revision == ModelRevision::BuiltinV2 {
+        if revision != ModelRevision::BuiltinV1 {
             match model {
                 WindModel::Clarinet => {
                     bore.exciter = Exciter::ClarinetReed;

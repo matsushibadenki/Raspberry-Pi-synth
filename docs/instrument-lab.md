@@ -4,10 +4,10 @@
 
 ```sh
 cargo build --release --locked --bin instrument-lab
-target/release/instrument-lab render docs/examples/instrument-lab/violin.json violin-baseline.wav > violin-baseline.json
-target/release/instrument-lab measure violin-baseline.json
-target/release/instrument-lab render docs/examples/instrument-lab/violin.json violin-candidate.wav > violin-candidate.json
-target/release/instrument-lab compare violin-baseline.json violin-candidate.json > comparison.json
+case_file=docs/examples/instrument-lab/stage-93/cello.json
+target/release/instrument-lab render "$case_file" cello-v2.wav --profile builtin_v2 > cello-v2.json
+target/release/instrument-lab render "$case_file" cello-v3.wav --profile builtin_v3 > cello-v3.json
+target/release/instrument-lab compare cello-v2.json cello-v3.json > comparison.json
 ```
 
 このコマンドは既存DSPと通常の楽器用MIDI処理で、ALSAやMIDI機器を開かずにステレオFloat32 WAVを生成します。弦とピアノの内蔵ルーム残響を切り、胴や響板の共鳴は測定に含めます。候補の描画では同じイベント列を使い、`render.revision` にコミットIDなど比較対象が分かる値を入れてください。同じビルド・環境・設定では、決まった初期シードから再現できます。
@@ -20,11 +20,11 @@ The command renders stereo Float32 WAV through the existing DSP and its MIDI han
 
 ## レンダリング設定 / Render settings / 渲染设置
 
-**日本語**　`schema_version` は `1`、`render.profile` は `builtin_v1` または `builtin_v2` を指定します。イベントは `at_ms` の昇順に並べます。同じフレームに丸められるイベントは記述順に適用します。イベント型は `note_on`、`note_off`、`cc`、`pitch_bend` と、それぞれに対応する `midi2_` 付きの型です。MIDI 2.0の `midi2_note_off` にはリリースの `velocity` も指定します。比較用テイクのJSONにはイベント列を含む設定と生成WAVの絶対パスが入ります。別環境に渡す場合はWAVのパスを調整してください。
+**日本語**　`schema_version` は `1`、`render.profile` は `builtin_v1`、`builtin_v2`、`builtin_v3` から選びます。イベントは `at_ms` の昇順に並べます。同じフレームに丸められるイベントは記述順に適用します。イベント型は `note_on`、`note_off`、`cc`、`pitch_bend`、`poly_pressure` と、それぞれに対応する `midi2_` 付きの型です。MIDI 2.0の `midi2_note_off` にはリリースの `velocity` も指定します。比較用テイクのJSONにはイベント列を含む設定と生成WAVの絶対パスが入ります。別環境に渡す場合はWAVのパスを調整してください。
 
-**English**　Use `schema_version: 1` and select `builtin_v1` or `builtin_v2` in `render.profile`. List events by ascending `at_ms`. Events that round to the same frame keep their listed order. Supported types are `note_on`, `note_off`, `cc` and `pitch_bend`, plus their `midi2_` forms. MIDI 2.0 `midi2_note_off` includes release `velocity`. The printed take JSON contains the exact render settings and an absolute WAV path. Adjust that path when moving a take to another machine.
+**English**　Use `schema_version: 1` and select `builtin_v1`, `builtin_v2` or `builtin_v3` in `render.profile`. List events by ascending `at_ms`. Events that round to the same frame keep their listed order. Supported types are `note_on`, `note_off`, `cc`, `pitch_bend` and `poly_pressure`, plus their `midi2_` forms. MIDI 2.0 `midi2_note_off` includes release `velocity`. The printed take JSON contains the exact render settings and an absolute WAV path. Adjust that path when moving a take to another machine.
 
-**简体中文**　使用 `schema_version: 1`，在 `render.profile` 中选择 `builtin_v1` 或 `builtin_v2`。事件按 `at_ms` 升序排列，取整到同一帧的事件按填写顺序执行。支持 `note_on`、`note_off`、`cc` 和 `pitch_bend` 及其 `midi2_` 形式。MIDI 2.0 的 `midi2_note_off` 也需提供松键 `velocity`。输出的录音 JSON 包含完整渲染设置和 WAV 的绝对路径。移到其他机器时请调整文件路径。
+**简体中文**　使用 `schema_version: 1`，在 `render.profile` 中选择 `builtin_v1`、`builtin_v2` 或 `builtin_v3`。事件按 `at_ms` 升序排列，取整到同一帧的事件按填写顺序执行。支持 `note_on`、`note_off`、`cc`、`pitch_bend` 和 `poly_pressure` 及其 `midi2_` 形式。MIDI 2.0 的 `midi2_note_off` 也需提供松键 `velocity`。输出的录音 JSON 包含完整渲染设置和 WAV 的绝对路径。移到其他机器时请调整文件路径。
 
 ## 実録音の登録 / Acoustic reference / 实录参考
 
@@ -72,11 +72,11 @@ Choose `mid` (the default stereo average), `left` or `right` for `channel`. The 
 
 ## 第92段階の比較 / Stage 92 comparison / 第 92 阶段对比
 
-ライブ演奏では4楽器の改良版 `builtin_v2` を使います。`instrument-lab` の `--profile` で旧版 `builtin_v1` と切り替え、同じ入力JSONを両方に渡します。改良版の係数は初期調整値です。下の結果はオフラインの合成音による比較で、実録音による校正とPi 5上での測定は保留です。
+第92段階の改良版は `builtin_v2` です。`instrument-lab` の `--profile` で旧版 `builtin_v1` と切り替え、同じ入力JSONを両方に渡します。改良版の係数は初期調整値です。下の結果はオフラインの合成音による比較で、実録音による校正とPi 5上での測定は保留です。
 
-Live playback uses the revised `builtin_v2` for the four instruments. Use `--profile` to render the same case with `builtin_v1` and `builtin_v2`. The revised coefficients are initial values. The figures below compare offline renders. Calibration against acoustic recordings and Pi 5 performance measurements are pending.
+Stage 92 uses the revised `builtin_v2` profile. Use `--profile` to render the same case with `builtin_v1` and `builtin_v2`. The revised coefficients are initial values. The figures below compare offline renders. Calibration against acoustic recordings and Pi 5 performance measurements are pending.
 
-实时演奏的这四种乐器使用改进版 `builtin_v2`。通过 `--profile` 用 `builtin_v1` 和 `builtin_v2` 渲染同一配置。改进版采用初始调校系数。下表为离线合成结果，实录校准与 Pi 5 性能测量待进行。
+第 92 阶段的改进版本为 `builtin_v2`。通过 `--profile` 用 `builtin_v1` 和 `builtin_v2` 渲染同一配置。改进版采用初始调校系数。下表为离线合成结果，实录校准与 Pi 5 性能测量待进行。
 
 ```sh
 case_file=docs/examples/instrument-lab/stage-92/clarinet.json
@@ -112,3 +112,18 @@ target/release/instrument-lab compare clarinet-v1.json clarinet-v2.json
 **简体中文**　数据顺序为旧版 → 新版。384 kHz 使用相同配置并将 `render.sample_rate` 改为 `384000`。单簧管的 RMS 起音值包含仍在发声的旧音，无法据此推断音区切换时长。切换指令后 20 ms 开始的 25 ms 窗口内，新版在两种采样率均约为 −1 音分。小提琴和小号的分音电平仍随采样率变化。定音鼓配置跟踪非谐分音，关闭了音高估计。
 
 [弓弦摩擦 / Bowed-string friction / 弓弦摩擦](https://doi.org/10.17863/CAM.20507) · [クラリネットの音響測定 / Clarinet acoustics / 单簧管声学](https://phys.unsw.edu.au/music/clarinet/) · [金管の唇と管 / Brass lip and bore / 铜管唇振与管体](https://phys.unsw.edu.au/jw/brassacoustics.html) · [ティンパニの膜と打撃 / Timpani membrane and excitation / 定音鼓鼓膜与激励](https://www.pure.ed.ac.uk/ws/portalfiles/portal/11222102/timpani.pdf)
+
+## 第93段階の独奏弦 / Stage 93 solo strings / 第 93 阶段独奏弦乐
+
+**日本語**　ライブ演奏の既定は `builtin_v3` です。冒頭の比較例はチェロの弓返し、レガート、MIDI 1.0／2.0のノート単位の弓圧を同じフレーズで描画します。48 kHzでは `render.sample_rate` を `48000` に変更します。駒の反射と摩擦の係数は初期調整値です。滑走時の摩擦を履歴に応じて変える設計は弓弦摩擦の研究を参考にしています。 [Woodhouse & Galluzzo](https://api.repository.cam.ac.uk/server/api/core/bitstreams/5f4c1051-7ef1-492b-adf1-a0e799c218fb/content)
+
+**English**　Live playback defaults to `builtin_v3`. The quick start renders the same cello phrase with a bow reversal, legato and MIDI 1.0 and 2.0 per-note bow pressure. Set `render.sample_rate` to `48000` for the 48 kHz run. Bridge reflection and friction use initial voicings. The design draws on bowed-string research to vary sliding friction with recent contact history. [Woodhouse & Galluzzo](https://api.repository.cam.ac.uk/server/api/core/bitstreams/5f4c1051-7ef1-492b-adf1-a0e799c218fb/content)
+
+**简体中文**　实时演奏默认使用 `builtin_v3`。快速开始示例用同一大提琴乐句比较换弓、连奏以及 MIDI 1.0 和 2.0 逐音符弓压。将 `render.sample_rate` 改为 `48000` 可对比 48 kHz。琴桥反射和摩擦采用初始调校值。滑动摩擦随近期接触历史变化的设计参考了弓弦摩擦研究。 [Woodhouse 和 Galluzzo](https://api.repository.cam.ac.uk/server/api/core/bitstreams/5f4c1051-7ef1-492b-adf1-a0e799c218fb/content)
+
+| チェロ / Cello / 大提琴 | 音程偏差 / Pitch error / 音高偏差 (cent) | 起音10–90% / Rise / 上升 (ms) | 基音 / Fundamental / 基频电平 (dBFS) |
+| --- | ---: | ---: | ---: |
+| 48 kHz | −2.4 → −2.7 | 221 → 245 | −24.0 → −24.1 |
+| 384 kHz | −2.6 → −2.3 | 221 → 245 | −26.0 → −26.8 |
+
+数値はV2 → V3です。起音の測定区間にはプレッシャー操作を含みます。 / Figures show V2 → V3. The attack window includes a pressure change. / 数值顺序为 V2 → V3。起音测量区间包含一次触后变化。

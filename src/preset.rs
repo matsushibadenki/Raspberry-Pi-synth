@@ -243,7 +243,7 @@ pub fn save_patch(path: &Path, patch: Patch) -> io::Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Waveform;
+    use crate::{AnalogModulation, FilterMode, FilterSlope, ModulationEnvelope, Waveform};
 
     #[test]
     fn preset_round_trip_and_atomic_replacement() {
@@ -252,6 +252,21 @@ mod tests {
         save(&path, Parameters::default()).unwrap();
         let modified = Parameters {
             waveform: Waveform::Saw,
+            filter_mode: FilterMode::BandPass,
+            filter_slope: FilterSlope::Db12,
+            filter_resonance: 0.81,
+            filter_drive_db: 9.0,
+            modulation: AnalogModulation {
+                envelope: ModulationEnvelope {
+                    attack_ms: 8.0,
+                    ..Default::default()
+                },
+                envelope_pitch_semitones: -8.0,
+                envelope_cutoff_octaves: 3.0,
+                oscillator_cutoff_octaves: 0.3,
+                cross_fm_depth: 1.2,
+                oscillator_b_semitones: 7.0,
+            },
             gain_db: -9.0,
             ..Parameters::default()
         };
@@ -270,6 +285,24 @@ mod tests {
         );
         assert_eq!(read(&path).unwrap(), bytes);
         assert_eq!(directory.path().read_dir().unwrap().count(), 1);
+    }
+
+    #[test]
+    fn older_preset_files_use_ladder_defaults() {
+        let legacy = br#"{
+          "version": 1,
+          "parameters": {
+            "waveform":"saw","cutoff_hz":500,"attack_ms":5,
+            "decay_ms":100,"sustain":0.8,"release_ms":5,"gain_db":0
+          }
+        }"#;
+        let patch = decode_patch(legacy).unwrap();
+        let defaults = Parameters::default();
+        assert_eq!(patch.parameters.filter_mode, FilterMode::LowPass);
+        assert_eq!(patch.parameters.modulation, AnalogModulation::default());
+        assert_eq!(patch.parameters.filter_slope, FilterSlope::Db24);
+        assert_eq!(patch.parameters.filter_resonance, defaults.filter_resonance);
+        assert_eq!(patch.parameters.filter_drive_db, defaults.filter_drive_db);
     }
 
     #[test]

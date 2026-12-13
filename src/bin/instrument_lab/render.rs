@@ -1,7 +1,7 @@
 use super::{Case, Result};
 use raspberry_pi_synth::{
     instruments::{InstrumentKind, ModelRevision, StereoInstrument},
-    midi::Message,
+    midi::{ControlValue, Message},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -33,10 +33,12 @@ enum Performance {
     NoteOff { note: u8 },
     Cc { number: u8, value: u8 },
     PitchBend { value: i16 },
+    PolyPressure { note: u8, value: u8 },
     Midi2NoteOn { note: u8, velocity: u16 },
     Midi2NoteOff { note: u8, velocity: u16 },
     Midi2Cc { number: u8, value: u32 },
     Midi2PitchBend { value: u32 },
+    Midi2PolyPressure { note: u8, value: u32 },
 }
 
 impl Performance {
@@ -52,6 +54,12 @@ impl Performance {
             Self::PitchBend { value } if (-8192..=8191).contains(&value) => {
                 Message::PitchBend(value)
             }
+            Self::PolyPressure { note, value } if note < 128 && value < 128 => {
+                Message::PolyPressure {
+                    note,
+                    value: ControlValue::Midi1(value),
+                }
+            }
             Self::Midi2NoteOn { note, velocity } if note < 128 && velocity != 0 => {
                 Message::Midi2NoteOn { note, velocity }
             }
@@ -62,6 +70,10 @@ impl Performance {
                 Message::Midi2ControlChange { number, value }
             }
             Self::Midi2PitchBend { value } => Message::Midi2PitchBend(value),
+            Self::Midi2PolyPressure { note, value } if note < 128 => Message::PolyPressure {
+                note,
+                value: ControlValue::Midi2(value),
+            },
             _ => return Err("invalid MIDI message data".into()),
         };
         Ok(message)

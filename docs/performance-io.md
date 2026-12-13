@@ -8,11 +8,35 @@ synth --probe-pcm hw:CARD=USB,DEV=0 --pairs 2
 synth 20:0 hw:CARD=USB,DEV=0 --live-route 0:1 analog --live-route 0:2 piano --output-pair 0:2 2 --sample-rate 384000 --pcm-format s32
 ```
 
-**English**　Pair 1 uses hardware channels 1–2. This example sends the piano on MIDI channel 2 to hardware channels 3–4. Repeat `--output-pair GROUP:CHANNEL PAIR` for live routes or song tracks. Routes on the same pair are summed and peak-limited. The snapshot reports `output_pair` per route. For an I²S DAC, enable its board-specific audio driver, select its ALSA card and probe the rate and pair count. Set `--compressor-db -18` for live routes, or `"compressor_db":-18` on a song track, to apply stereo-linked peak compression before chorus and delay. The threshold accepts −60 to 0 dB.
+**English**　Pair 1 uses hardware channels 1–2. This example sends the piano on MIDI channel 2 to hardware channels 3–4. Repeat `--output-pair GROUP:CHANNEL PAIR` for live routes or song tracks. Routes on the same pair are summed and peak-limited. The snapshot reports `output_pair` per route. For an I²S DAC, enable its board-specific audio driver, select its ALSA card and probe the rate and pair count.
 
-**日本語**　ペア1は物理チャンネル1・2です。上の例ではMIDIチャンネル2のピアノを物理チャンネル3・4へ送ります。`--output-pair` はライブ・ソングのルートごとに指定でき、同じ出力ペアの音を加算してピークを制限します。モニターの `output_pair` で割り当てを確認できます。I²S DACは基板指定のドライバーを有効にし、ALSAカード名でレートとペア数を照会します。ライブでは `--compressor-db -18`、ソングではトラックに `"compressor_db":-18` を指定すると、コーラスとディレイの前で左右連動のピーク圧縮を行います。しきい値は−60〜0 dBです。
+**日本語**　ペア1は物理チャンネル1・2です。上の例ではMIDIチャンネル2のピアノを物理チャンネル3・4へ送ります。`--output-pair` はライブ・ソングのルートごとに指定でき、同じ出力ペアの音を加算してピークを制限します。モニターの `output_pair` で割り当てを確認できます。I²S DACは基板指定のドライバーを有効にし、ALSAカード名でレートとペア数を照会します。
 
-**简体中文**　第 1 对输出对应物理通道 1–2。上例将 MIDI 通道 2 的钢琴送到物理通道 3–4。可为实时路由或歌曲轨道重复指定 `--output-pair`。分配到同一对输出的信号先求和再限峰。监控快照中的 `output_pair` 显示各路由的分配。I²S DAC 需启用板卡指定的驱动，再按 ALSA 卡名查询采样率及输出对数。实时路由可用 `--compressor-db -18`，歌曲轨道可用 `"compressor_db":-18`，在合唱和延迟前启用左右联动峰值压缩，阈值为 −60 到 0 dB。
+**简体中文**　第 1 对输出对应物理通道 1–2。上例将 MIDI 通道 2 的钢琴送到物理通道 3–4。可为实时路由或歌曲轨道重复指定 `--output-pair`。分配到同一对输出的信号先求和再限峰。监控快照中的 `output_pair` 显示各路由的分配。I²S DAC 需启用板卡指定的驱动，再按 ALSA 卡名查询采样率及输出对数。
+
+## Stereo compressor
+
+```sh
+synth 24:0 hw:CARD=USB,DEV=0 --compressor-settings docs/examples/compressor.json
+```
+
+**日本語**　ライブの各ルートではコーラス、ディレイ、エフェクトグラフの前で動作します。ソングでは設定オブジェクトを各トラックの `compressor` に入れます。`--compressor-db -18` とトラックの `"compressor_db": -18` も利用でき、省略した設定は4:1、ニー6 dB、ピーク検出、アタック3 ms、リリース80 msです。左右の検出値の大きい方から求めた同じゲインを両チャンネルに適用し、先読み遅延を追加しません。アタックとリリースはゲインリダクションの時定数です。
+
+**English**　The compressor runs per live route before chorus, delay and the effects graph. For a song track, place the settings object under `compressor`. The existing `--compressor-db -18` and track `"compressor_db": -18` use a 4:1 ratio, 6 dB knee, peak detection, 3 ms attack and 80 ms release. The louder detector channel drives the same gain on both channels, with no lookahead latency. Attack and release specify gain-reduction time constants.
+
+**简体中文**　压缩器在每条实时路由的合唱、延迟和效果图之前运行。歌曲中可把配置对象放在轨道的 `compressor` 字段下。原有 `--compressor-db -18` 及轨道的 `"compressor_db": -18` 使用 4:1 比率、6 dB 拐点、峰值检测、3 ms 启动和 80 ms 释放。以检测值较大的通道计算统一增益并应用到两侧，无前瞻延迟。启动和释放为增益衰减的时间常数。
+
+| Field | Range / 範囲 / 范围 |
+| --- | --- |
+| `threshold_db` | −60–0 dBFS |
+| `ratio` | 1–40 |
+| `knee_db` | 0–24 dB, 0 = hard knee |
+| `attack_ms`, `release_ms` | 0–200 ms, 1–2000 ms |
+| `detector`, `rms_ms` | `"peak"` or `"rms"`, 1–100 ms |
+| `sidechain_hp_hz` | 0–300 Hz, 0 = off |
+| `makeup_db`, `mix` | −24–+24 dB, 0–1 |
+
+[Settings example](examples/compressor.json) · [Feed-forward compressor design (Giannoulis, Massberg & Reiss)](https://aes.org/publications/elibrary/elibrary-page/?id=16354)
 
 ## Network MIDI and OSC / ネットワークMIDIとOSC / 网络 MIDI 与 OSC
 

@@ -17,7 +17,7 @@ type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
 const VERSION: u32 = 1;
 const USAGE: &str = "\
-Usage: instrument-lab render CASE.json NEW.wav [--profile builtin_v1|builtin_v2] > take.json
+Usage: instrument-lab render CASE.json NEW.wav [--profile builtin_v1|builtin_v2|builtin_v3] > take.json
        instrument-lab measure TAKE.json
        instrument-lab compare BASELINE.json CANDIDATE.json";
 
@@ -131,9 +131,11 @@ fn run() -> Result<()> {
                     case.render.profile = match profile.to_str() {
                         Some("builtin_v1") => ModelRevision::BuiltinV1,
                         Some("builtin_v2") => ModelRevision::BuiltinV2,
+                        Some("builtin_v3") => ModelRevision::BuiltinV3,
                         _ => {
                             return Err(
-                                "unknown model profile; use builtin_v1 or builtin_v2".into()
+                                "unknown model profile; use builtin_v1, builtin_v2 or builtin_v3"
+                                    .into(),
                             );
                         }
                     };

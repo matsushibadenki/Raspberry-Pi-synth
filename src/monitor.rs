@@ -696,6 +696,8 @@ pub struct RouteStatus {
     pub output_pair: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stream_missing_voice_frames: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vocoder: Option<VocoderStatus>,
     pub instrument: InstrumentKind,
     pub mpe_lower_members: u8,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -711,6 +713,18 @@ pub struct RouteStatus {
     pub track_mix: Option<TrackMixStatus>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub recording_capacity_rejections: Option<u64>,
+}
+
+#[derive(Clone, Copy, Serialize)]
+pub struct VocoderStatus {
+    pub source: &'static str,
+    pub ready: bool,
+    pub buffered_frames: usize,
+    pub buffer_underflows: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub capture_xruns: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub capture_queue_overruns: Option<u64>,
 }
 
 #[derive(Serialize)]
@@ -1143,7 +1157,19 @@ mod tests {
             gain_db: -12.0,
             ..Parameters::default()
         };
-        publisher.publish(start, |_| {
+        publisher.publish(start, |routes| {
+            routes.push(RouteStatus {
+                vocoder: Some(VocoderStatus {
+                    source: "microphone",
+                    ready: true,
+                    buffered_frames: 384,
+                    buffer_underflows: 2,
+                    capture_xruns: Some(1),
+                    capture_queue_overruns: Some(0),
+                }),
+                ..RouteStatus::default()
+            });
+            routes.push(RouteStatus::default());
             (status, parameters, OutputParameters::default(), None)
         });
         publisher.publish(start + Duration::from_millis(1), |_| {
@@ -1160,6 +1186,14 @@ mod tests {
         assert_eq!(body["status"]["period_frames"], 128);
         assert_eq!(body["status"]["pcm_format"], "S16_LE");
         assert_eq!(body["status"]["xruns"], 3);
+        let vocoder = &body["routes"][0]["vocoder"];
+        assert_eq!(vocoder["source"], "microphone");
+        assert_eq!(vocoder["ready"], true);
+        assert_eq!(vocoder["buffered_frames"], 384);
+        assert_eq!(vocoder["buffer_underflows"], 2);
+        assert_eq!(vocoder["capture_xruns"], 1);
+        assert_eq!(vocoder["capture_queue_overruns"], 0);
+        assert!(body["routes"][1].get("vocoder").is_none());
         assert_eq!(body["parameters"]["gain_db"], -12.0);
         assert_eq!(body["preset_name"], "test-patch");
     }
