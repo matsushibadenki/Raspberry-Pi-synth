@@ -25,7 +25,7 @@
 //! one complex weight per mode and receiver): two close microphones, and two
 //! distant directions that excite the room.
 
-use crate::design::NZONES;
+use crate::design::{interp, Unison, NZONES};
 use crate::simd::F4;
 use std::f64::consts::PI;
 
@@ -98,6 +98,10 @@ pub struct Soundboard {
 
 impl Soundboard {
     pub fn new(fs: f64) -> Soundboard {
+        Self::for_unison(fs, Unison::Reference)
+    }
+
+    pub(crate) fn for_unison(fs: f64, unison: Unison) -> Soundboard {
         let word = |i: usize| f32::from_le_bytes([TABLE[4 * i], TABLE[4 * i + 1], TABLE[4 * i + 2], TABLE[4 * i + 3]]) as f64;
         let total = u32::from_le_bytes([TABLE[0], TABLE[1], TABLE[2], TABLE[3]]) as usize;
         let rec = u32::from_le_bytes([TABLE[4], TABLE[5], TABLE[6], TABLE[7]]) as usize;
@@ -117,6 +121,16 @@ impl Soundboard {
         for i in 0..n {
             let r = |k: usize| word(2 + i * rec + k);
             let (f, alpha) = (r(0), r(1));
+            let weight = match unison {
+                Unison::Acoustic => interp(f, &[
+                    (64.0, 0.0), (100.0, 0.42), (180.0, 1.0), (340.0, 1.0),
+                    (500.0, 0.58), (760.0, 0.0),
+                ], false),
+                Unison::Reference => 0.0,
+            };
+            // Let the large plate modes ring longer. Recalculate the mobility
+            // cap with the new loss so a strong mode cannot dominate the strings.
+            let alpha = alpha * (1.0 - 0.24 * weight);
             // conductance of this mode alone at its resonance, at its most mobile bridge point
             let g_res = (0..NZONES).map(|z| r(2 + z) * r(2 + z) / (2.0 * alpha)).fold(0.0, f64::max);
             let bscale = if g_res > G_CAP { (G_CAP / g_res).sqrt() } else { 1.0 };
@@ -141,7 +155,8 @@ impl Soundboard {
             let p2 = pr * pr + pi * pi;
             for c in 0..NOUT {
                 // out = Re(W s) = wr Re(s) - wi Im(s)
-                let (w0, w1) = (r(3 + NZONES + 2 * c) * rscale, -r(4 + NZONES + 2 * c) * rscale);
+                let pickup = rscale * (1.0 + if c < 2 { 0.26 * weight } else { 0.12 * weight });
+                let (w0, w1) = (r(3 + NZONES + 2 * c) * pickup, -r(4 + NZONES + 2 * c) * pickup);
                 m.rad[2 * c] = w0 as f32;
                 m.rad[2 * c + 1] = w1 as f32;
                 // The loop reads the state after the step, q = p s:
@@ -300,5 +315,35 @@ impl Soundboard {
             self.count = 0;
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn acoustic_voicing_extends_low_mid_modes_and_keeps_bridge_loading_bounded() {
+        for fs in [44_100.0, 96_000.0] {
+            let reference = Soundboard::new(fs);
+            let acoustic = Soundboard::for_unison(fs, Unison::Acoustic);
+            for (i, &hz) in acoustic.freqs.iter().enumerate() {
+                let before = &reference.modes[i];
+                let after = &acoustic.modes[i];
+                if hz >= 760.0 {
+                    assert_eq!((before.pr, before.pi, before.rad), (after.pr, after.pi, after.rad));
+                    continue;
+                }
+                let radius = |mode: &Mode| f64::from(mode.pr).hypot(f64::from(mode.pi));
+                let loss = -fs * radius(after).ln();
+                assert!(loss > 0.0);
+                for win in after.win {
+                    assert!(fs * f64::from(win).powi(2) / (2.0 * loss) <= 1.001 * G_CAP);
+                }
+                if (180.0..=340.0).contains(&hz) {
+                    assert!(radius(after).powf(0.12 * fs) > 1.5 * radius(before).powf(0.12 * fs));
+                }
+            }
+        }
     }
 }

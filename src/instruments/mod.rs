@@ -11,7 +11,7 @@ mod woodwinds;
 pub use percussion::{PercussionEngine, PercussionModel};
 pub use winds::{WindEngine, WindModel};
 
-use piano_engine::{design::Unison, engine::Engine};
+use piano_engine::{concert::ConcertGrand, engine::Engine};
 
 use crate::audio::StereoFrame;
 use crate::midi::{ControlValue, Message, centered};
@@ -24,6 +24,9 @@ pub enum InstrumentKind {
     #[default]
     Basic,
     Piano,
+    PianoCfx,
+    PianoD274,
+    PianoD282,
     Spectral,
     Strings,
     Analog,
@@ -41,6 +44,9 @@ impl InstrumentKind {
         match name {
             "basic" => Some(Self::Basic),
             "piano" => Some(Self::Piano),
+            "piano-cfx" => Some(Self::PianoCfx),
+            "piano-d274" => Some(Self::PianoD274),
+            "piano-d282" => Some(Self::PianoD282),
             "spectral" => Some(Self::Spectral),
             "strings" => Some(Self::Strings),
             "violin" => Some(Self::SoloString(StringModel::Violin)),
@@ -108,13 +114,33 @@ impl StereoInstrument {
         let rate_hz = f64::from(rate);
         let engine =
             match kind {
-                InstrumentKind::Piano => {
-                    let mut engine = Engine::with_unison(rate_hz, Unison::Acoustic);
+                InstrumentKind::Piano
+                | InstrumentKind::PianoCfx
+                | InstrumentKind::PianoD274
+                | InstrumentKind::PianoD282 => {
+                    let grand = match kind {
+                        InstrumentKind::PianoCfx => ConcertGrand::Cfx,
+                        InstrumentKind::PianoD274 => ConcertGrand::ModelD,
+                        InstrumentKind::PianoD282 => ConcertGrand::D282,
+                        _ => ConcertGrand::F1,
+                    };
+                    let mut engine = Engine::with_concert_grand(rate_hz, grand);
                     engine.gain = 0.013;
                     engine.set_hardness(0.45);
                     engine.room_amount = 0.3;
                     engine.knock = 0.8;
+                    engine.release_noise = 0.8;
                     engine.body = 0.45;
+                    engine.set_warmth(0.35);
+                    engine.set_attack_grain(0.40);
+                    engine.cabinet_amount = 0.12;
+                    engine.lid_amount = 0.35;
+                    engine.duplex_amount = 0.26;
+                    engine.pedal_noise = 0.25;
+                    // The native app defaults to the geometric center of each EQ band.
+                    let q = 0.25 * 16.0_f64.powf(0.40);
+                    engine.set_eq_band(0, 120.0, 2.4, q);
+                    engine.set_eq_band(1, 500.0, 1.8, q);
                     EngineState::Piano(Box::new(engine))
                 }
                 InstrumentKind::Spectral => {
@@ -182,9 +208,23 @@ impl StereoInstrument {
                 self.note_on(note, f64::from(velocity) / 127.0);
             }
             Message::Midi2NoteOn { note, velocity } => {
-                self.note_on(note, f64::from(velocity) / 65_535.0);
+                let velocity = f64::from(velocity) / 65_535.0;
+                // The piano's touch curve starts at 1/127. Map the full
+                // MIDI 2.0 range onto that curve, including a strike at zero.
+                let velocity = if matches!(self.engine, EngineState::Piano(_)) {
+                    (1.0 + 126.0 * velocity) / 127.0
+                } else {
+                    velocity
+                };
+                self.note_on(note, velocity);
             }
-            Message::NoteOff(note) | Message::Midi2NoteOff { note, .. } => self.note_off(note),
+            Message::NoteOff(note) => self.note_off(note, 0.5),
+            Message::Midi1NoteOff { note, velocity } if velocity <= 127 => {
+                self.note_off(note, f64::from(velocity) / 127.0);
+            }
+            Message::Midi2NoteOff { note, velocity } => {
+                self.note_off(note, f64::from(velocity) / 65_535.0);
+            }
             Message::ControlChange { number, value } if value <= 127 => {
                 self.control(number, ControlValue::Midi1(value));
             }
@@ -226,7 +266,10 @@ impl StereoInstrument {
     pub fn reset(&mut self) {
         self.held.fill(0);
         match &mut self.engine {
-            EngineState::Piano(engine) => engine.all_off(),
+            EngineState::Piano(engine) => {
+                self.soft_pedal = false;
+                engine.all_off();
+            }
             EngineState::Spectral(engine) => engine.reset(),
             EngineState::Strings(engine) => engine.all_off(),
             EngineState::Wind(engine) => engine.reset(),
@@ -268,7 +311,7 @@ impl StereoInstrument {
 
     fn note_on(&mut self, note: u8, velocity: f64) {
         if velocity == 0.0 {
-            self.note_off(note);
+            self.note_off(note, 0.5);
             return;
         }
         let Some(held) = self.held.get_mut(usize::from(note)) else {
@@ -291,7 +334,7 @@ impl StereoInstrument {
         }
     }
 
-    fn note_off(&mut self, note: u8) {
+    fn note_off(&mut self, note: u8, velocity: f64) {
         let Some(held) = self
             .held
             .get_mut(usize::from(note))
@@ -301,13 +344,13 @@ impl StereoInstrument {
         };
         *held -= 1;
         if *held == 0 {
-            self.release_note(usize::from(note));
+            self.release_note(usize::from(note), velocity);
         }
     }
 
-    fn release_note(&mut self, note: usize) {
+    fn release_note(&mut self, note: usize, velocity: f64) {
         match &mut self.engine {
-            EngineState::Piano(engine) => engine.note_off(note),
+            EngineState::Piano(engine) => engine.note_off_with_velocity(note, velocity),
             EngineState::Spectral(engine) => engine.note_off(note),
             EngineState::Strings(engine) => engine.note_off(note as u32),
             EngineState::Wind(engine) => engine.note_off(note as u8),
@@ -317,12 +360,17 @@ impl StereoInstrument {
     }
 
     fn release(&mut self) {
-        self.control(64, ControlValue::Midi1(0));
-        self.soft_pedal = false;
+        self.reset_pedals();
         for note in 0..self.held.len() {
             if std::mem::take(&mut self.held[note]) != 0 {
-                self.release_note(note);
+                self.release_note(note, 0.5);
             }
+        }
+    }
+
+    fn reset_pedals(&mut self) {
+        for number in [64, 66, 67] {
+            self.control(number, ControlValue::Midi1(0));
         }
     }
 
@@ -340,9 +388,8 @@ impl StereoInstrument {
 
     fn control(&mut self, number: u8, value: ControlValue) {
         if number == 121 {
-            self.control(64, ControlValue::Midi1(0));
+            self.reset_pedals();
             self.bend(0.0);
-            self.soft_pedal = false;
             if let EngineState::Wind(engine) = &mut self.engine {
                 engine.set_pressure(0.6);
                 engine.set_tone(0.5);
@@ -361,6 +408,11 @@ impl StereoInstrument {
         }
         match (number, &mut self.engine) {
             (64, EngineState::Piano(engine)) => engine.set_pedal_position(value.unit()),
+            (66, EngineState::Piano(engine)) => engine.set_sostenuto(value.is_on(), true),
+            (67, EngineState::Piano(engine)) => {
+                self.soft_pedal = value.is_on();
+                engine.set_soft_pedal_motion(self.soft_pedal);
+            }
             (64, EngineState::Spectral(engine)) => engine.sustain(value.unit() as f32),
             (64, EngineState::Strings(engine)) => engine.sustain(value.unit() as f32),
             (64, EngineState::Sampler(engine)) => engine.sustain(value.is_on()),
@@ -392,5 +444,129 @@ impl StereoInstrument {
             (123, _) => self.release(),
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ump::Decoder;
+
+    #[test]
+    fn piano_choices_load_their_string_scales_at_startup() {
+        let mut bass_lengths = Vec::new();
+        for (instrument, strings) in [
+            ("piano", 2),
+            ("piano-cfx", 3),
+            ("piano-d274", 3),
+            ("piano-d282", 2),
+        ] {
+            let kind = InstrumentKind::parse(instrument).unwrap();
+            assert_eq!(serde_json::to_value(kind).unwrap(), instrument);
+            let piano = StereoInstrument::new(kind, 48_000).unwrap();
+            let EngineState::Piano(engine) = piano.engine else {
+                panic!("expected a piano");
+            };
+            let key = &engine.voices[34 - 21].key;
+            assert_eq!(key.n_struck, strings);
+            assert!(!bass_lengths.contains(&key.length));
+            bass_lengths.push(key.length);
+        }
+    }
+
+    #[test]
+    fn piano_renders_eight_notes_and_routes_ump_pedals_at_384_khz() {
+        let mut piano = StereoInstrument::new(InstrumentKind::PianoD274, 384_000).unwrap();
+        let mut decoder = Decoder::new(0, 0);
+        for note in 48..56 {
+            let message = decoder
+                .push(u32::from_be_bytes([0x20, 0x90, note, 96]))
+                .unwrap();
+            piano.apply_midi(message);
+        }
+        piano.apply_midi(decoder.push(0x20b0427f).unwrap()); // CC66
+
+        let mut frames = [[0.0; 2]; 1024];
+        let mut peak = 0.0_f32;
+        for step in 0..32 {
+            piano.apply_midi(Message::Midi2ControlChange {
+                number: 64,
+                value: (u32::MAX / 31) * step,
+            });
+            piano.render(&mut frames);
+            for frame in frames {
+                for sample in frame {
+                    assert!(sample.is_finite());
+                    peak = peak.max(sample.abs());
+                }
+            }
+        }
+        assert!(peak > 1e-5);
+
+        let first_release = decoder.push(0x20803025).unwrap();
+        assert_eq!(
+            first_release,
+            Message::Midi1NoteOff {
+                note: 48,
+                velocity: 0x25,
+            },
+        );
+        piano.apply_midi(first_release);
+        assert!(decoder.push(0x40803100).is_none());
+        let second_release = decoder.push(0x12340000).unwrap();
+        assert_eq!(
+            second_release,
+            Message::Midi2NoteOff {
+                note: 49,
+                velocity: 0x1234,
+            },
+        );
+        piano.apply_midi(second_release);
+        piano.apply_midi(Message::ControlChange {
+            number: 64,
+            value: 0,
+        });
+
+        assert!(decoder.push(0x40903c00).is_none());
+        piano.apply_midi(decoder.push(0).unwrap()); // MIDI 2.0 zero-velocity note on
+        assert_eq!(piano.held[60], 1);
+        piano.apply_midi(Message::NoteOff(60));
+        let EngineState::Piano(engine) = &piano.engine else {
+            unreachable!();
+        };
+        for note in [48, 49] {
+            assert!(!engine.voices[note - 21].held);
+            assert_eq!(engine.voices[note - 21].damp_target, 1.0);
+        }
+        assert!(engine.voices[60 - 21].damp_target < 1.0);
+
+        piano.apply_midi(Message::ControlChange {
+            number: 67,
+            value: 127,
+        });
+        assert!(piano.soft_pedal);
+        piano.apply_midi(Message::InputReset);
+        let EngineState::Piano(engine) = &piano.engine else {
+            unreachable!();
+        };
+        assert!(!piano.soft_pedal);
+        assert!(engine.voices[48 - 21].damp_target < 1.0);
+        assert!(!engine.voices.iter().any(|voice| voice.held));
+    }
+
+    #[test]
+    fn piano_preserves_midi2_velocity_steps_at_the_bottom_of_its_touch_curve() {
+        let mut piano = StereoInstrument::new(InstrumentKind::Piano, 48_000).unwrap();
+        let mut strike = |velocity| {
+            piano.reset();
+            piano.apply_midi(Message::Midi2NoteOn { note: 60, velocity });
+            let EngineState::Piano(engine) = &piano.engine else {
+                unreachable!();
+            };
+            engine.last_hammer_velocity
+        };
+        let minimum = strike(0);
+        assert!(minimum > 0.0);
+        assert!(strike(1) > minimum);
     }
 }

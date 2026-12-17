@@ -32,7 +32,7 @@ Vophex · [日本語](#vophex-ボコーダー向けライブラリ) · [English]
 | 🟢 [Done] | 15. MIDI 2.0 の第2段階 | 16 bit のベロシティと32 bit の CC・ピッチベンドを音源まで保持し、連続制御を倍精度で計算する。 |
 | 🟢 [Done] | 16. MIDI 2.0 の第3段階 | UMP ルートごとにボイス、CC、ピッチベンド、バンク／プログラムと出力処理を独立させ、共通のステレオ出力に合成する。 |
 | 🟢 [Done] | 17. MIDI 2.0 の第4段階 | `--list-devices` に UMP エンドポイント、対応プロトコル、Function Block、有効なグループを表示する。演奏中の UMP 再接続は MIDI ワーカーで行う。 |
-| 🟢 [Done] | 18. 音源・エフェクトの移植 | Piano F1、Spectral、Strings の DSP と、Synth を参考にしたアナログ音源・コーラス・FDN リバーブを ALSA 経路に接続する。 [起動方法](instruments.md) |
+| 🟢 [Done] | 18. 音源・エフェクトの移植 | Piano F1、Spectral、Strings の DSP と、Synth を参考にしたアナログ音源・コーラス・FDN リバーブを ALSA 経路に接続する。Piano の現行エンジンから4種類のグランドピアノ、半ペダルとソステヌート、MIDI 1.0／2.0の離鍵速度を取り込む。 [起動方法](instruments.md#piano-f1) |
 | 🟢 [Done] | アナログラダーフィルター | 非線形のゼロ遅延帰還、レゾナンスとドライブ、96 kHz以下での2倍オーバーサンプリングに対応。MIDI CC12・13とプリセットで傾斜とローパス・ハイパス・バンドパスを切り替える。 [Analog ladder filter](instruments.md#analog-ladder-filter) |
 | 🟢 [Done] | アナログ音源のポリ・モジュレーション | ボイス別ADSRで音程とカットオフを変調し、Osc Bの正弦成分から線形クロスFMとカットオフ変調を適用する。MIDIとプリセットに対応。 [操作ガイド](instruments.md#analog-modulation) |
 | ⭕️ [Pending] | 移植音源の実機検証 | Pi 5 で音色を比較し、48 kHz と384 kHz の発音数、xrun、CPU 負荷を測定する。 |
@@ -226,7 +226,7 @@ Software stages 1–92 are implemented. The rows below also cover streaming, per
 | 🟢 [Done] | 15. MIDI 2.0 phase 2 | Carries 16-bit velocity and 32-bit CC and pitch bend to the engine, with double-precision continuous controls. |
 | 🟢 [Done] | 16. MIDI 2.0 phase 3 | Keeps voices, CC, pitch bend, bank/program selection, and output processing independent per UMP route before the stereo mix. |
 | 🟢 [Done] | 17. MIDI 2.0 phase 4 | Lists UMP endpoints, supported protocols, Function Blocks, and active groups with `--list-devices`. The MIDI worker handles UMP reconnection during playback. |
-| 🟢 [Done] | 18. Instrument and effect ports | Connect the Piano F1, Spectral, and Strings engines and the Synth-derived analog engine, chorus, and FDN reverb to ALSA. [Usage](instruments.md) |
+| 🟢 [Done] | 18. Instrument and effect ports | Connect the Piano F1, Spectral, and Strings engines and the Synth-derived analog engine, chorus, and FDN reverb to ALSA. Bring four concert grands, half-pedaling, sostenuto, and MIDI 1.0/2.0 release velocity from the current Piano engine. [Usage](instruments.md#piano-f1) |
 | 🟢 [Done] | Analog ladder filter | The analog synth supports nonlinear zero-delay feedback, resonance and drive, and 2× oversampling through 96 kHz. Select the slope and low-pass, high-pass or band-pass mode with MIDI CC12 and CC13 or a preset. [Analog ladder filter](instruments.md#analog-ladder-filter) |
 | 🟢 [Done] | Analog poly modulation | Apply a per-voice ADSR to pitch and cutoff. Use Osc B's sine component for linear cross-FM and cutoff modulation. Includes MIDI controls and presets. [Controls](instruments.md#analog-modulation) |
 | ⭕️ [Pending] | Instrument validation on Pi 5 | Compare the sound and measure polyphony, xruns, and CPU load at 48 and 384 kHz. |
@@ -420,7 +420,7 @@ Research on excitation, resonances and acoustic measurements. [Bowed-string fric
 | 🟢 [Done] | 15. MIDI 2.0 第二阶段 | 将 16 位力度及 32 位 CC 和弯音传递至音源，并以双精度计算连续控制。 |
 | 🟢 [Done] | 16. MIDI 2.0 第三阶段 | 各 UMP 路由独立处理发音、CC、弯音、音色库／程序选择与输出，最终统一混音。 |
 | 🟢 [Done] | 17. MIDI 2.0 第四阶段 | 使用 `--list-devices` 查看 UMP 端点、支持的协议、功能块和有效组。播放期间由 MIDI 工作线程负责 UMP 重连。 |
-| 🟢 [Done] | 18. 移植音源与效果 | 将 Piano F1、Spectral、Strings 音源，以及参考 Synth 的模拟音源、合唱和 FDN 混响接入 ALSA。 [使用说明](instruments.md) |
+| 🟢 [Done] | 18. 移植音源与效果 | 将 Piano F1、Spectral、Strings 音源，以及参考 Synth 的模拟音源、合唱和 FDN 混响接入 ALSA。从当前 Piano 音源移植四种音乐会三角钢琴、半踏板、持音踏板和 MIDI 1.0/2.0 松键力度。 [使用说明](instruments.md#piano-f1) |
 | 🟢 [Done] | 模拟梯形滤波器 | 支持非线性零延迟反馈、共振与驱动，并在 96 kHz 及以下使用 2 倍过采样。可通过 MIDI CC12、CC13 或预设选择斜率及低通、高通或带通模式。 [Analog ladder filter](instruments.md#analog-ladder-filter) |
 | 🟢 [Done] | 模拟音源复音调制 | 各声部使用独立 ADSR 调制音高与截止频率。振荡器 B 的正弦分量用于线性交叉调频及截止频率调制。支持 MIDI 控制与预设。 [操作](instruments.md#analog-modulation) |
 | ⭕️ [Pending] | 在 Pi 5 上验证音源 | 对比音色并测量 48 kHz 与 384 kHz 下的复音数、xrun 和 CPU 负荷。 |

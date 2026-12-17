@@ -1524,6 +1524,7 @@ impl Groovebox {
             }
             | Message::NoteOn { note, velocity: 0 }
             | Message::NoteOff(note)
+            | Message::Midi1NoteOff { note, .. }
             | Message::Midi2NoteOff { note, .. } => Some((note, KeyEvent::Off)),
             Message::MpeMember {
                 event: MemberEvent::NoteOn { note, velocity },

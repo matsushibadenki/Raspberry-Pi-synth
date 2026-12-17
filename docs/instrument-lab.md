@@ -20,11 +20,11 @@ The command renders stereo Float32 WAV through the existing DSP and its MIDI han
 
 ## レンダリング設定 / Render settings / 渲染设置
 
-**日本語**　`schema_version` は `1`、`render.profile` は `builtin_v1`、`builtin_v2`、`builtin_v3` から選びます。イベントは `at_ms` の昇順に並べます。同じフレームに丸められるイベントは記述順に適用します。イベント型は `note_on`、`note_off`、`cc`、`pitch_bend`、`poly_pressure` と、それぞれに対応する `midi2_` 付きの型です。MIDI 2.0の `midi2_note_off` にはリリースの `velocity` も指定します。比較用テイクのJSONにはイベント列を含む設定と生成WAVの絶対パスが入ります。別環境に渡す場合はWAVのパスを調整してください。
+**日本語**　`schema_version` は `1`、`render.profile` は `builtin_v1`、`builtin_v2`、`builtin_v3` から選びます。イベントは `at_ms` の昇順に並べます。同じフレームに丸められるイベントは記述順に適用します。イベント型は `note_on`、`note_off`、`cc`、`pitch_bend`、`poly_pressure` と、それぞれに対応する `midi2_` 付きの型です。ピアノは `metadata.instrument` で `piano`、`piano-cfx`、`piano-d274`、`piano-d282` を選べます。MIDI 2.0の `midi2_note_off` には離鍵速度の `velocity` を指定します。MIDI 1.0の `note_off` では `velocity`（0〜127）を省略できます。比較用テイクのJSONにはイベント列を含む設定と生成WAVの絶対パスが入ります。別環境に渡す場合はWAVのパスを調整してください。
 
-**English**　Use `schema_version: 1` and select `builtin_v1`, `builtin_v2` or `builtin_v3` in `render.profile`. List events by ascending `at_ms`. Events that round to the same frame keep their listed order. Supported types are `note_on`, `note_off`, `cc`, `pitch_bend` and `poly_pressure`, plus their `midi2_` forms. MIDI 2.0 `midi2_note_off` includes release `velocity`. The printed take JSON contains the exact render settings and an absolute WAV path. Adjust that path when moving a take to another machine.
+**English**　Use `schema_version: 1` and select `builtin_v1`, `builtin_v2` or `builtin_v3` in `render.profile`. List events by ascending `at_ms`. Events that round to the same frame keep their listed order. Supported types are `note_on`, `note_off`, `cc`, `pitch_bend` and `poly_pressure`, plus their `midi2_` forms. Set `metadata.instrument` to `piano`, `piano-cfx`, `piano-d274`, or `piano-d282` for a piano render. Supply release `velocity` for MIDI 2.0 `midi2_note_off`. It is optional (0–127) in MIDI 1.0 `note_off`. The printed take JSON contains the exact render settings and an absolute WAV path. Adjust that path when moving a take to another machine.
 
-**简体中文**　使用 `schema_version: 1`，在 `render.profile` 中选择 `builtin_v1`、`builtin_v2` 或 `builtin_v3`。事件按 `at_ms` 升序排列，取整到同一帧的事件按填写顺序执行。支持 `note_on`、`note_off`、`cc`、`pitch_bend` 和 `poly_pressure` 及其 `midi2_` 形式。MIDI 2.0 的 `midi2_note_off` 也需提供松键 `velocity`。输出的录音 JSON 包含完整渲染设置和 WAV 的绝对路径。移到其他机器时请调整文件路径。
+**简体中文**　使用 `schema_version: 1`，在 `render.profile` 中选择 `builtin_v1`、`builtin_v2` 或 `builtin_v3`。事件按 `at_ms` 升序排列，取整到同一帧的事件按填写顺序执行。支持 `note_on`、`note_off`、`cc`、`pitch_bend` 和 `poly_pressure` 及其 `midi2_` 形式。渲染钢琴时，在 `metadata.instrument` 中选择 `piano`、`piano-cfx`、`piano-d274` 或 `piano-d282`。MIDI 2.0 的 `midi2_note_off` 需提供松键 `velocity`。MIDI 1.0 的 `note_off` 可省略 `velocity`（0–127）。输出的录音 JSON 包含完整渲染设置和 WAV 的绝对路径。移到其他机器时请调整文件路径。
 
 ## 実録音の登録 / Acoustic reference / 实录参考
 

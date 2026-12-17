@@ -126,9 +126,11 @@ pub fn run(mut source: InputSelector, channel: u8, path: &Path) -> Result<(), Bo
                 continue;
             }
             match midi::decode(&event, channel - 1) {
-                Some(Message::NoteOff(note) | Message::NoteOn { note, velocity: 0 })
-                    if note < 128 =>
-                {
+                Some(
+                    Message::NoteOff(note)
+                    | Message::Midi1NoteOff { note, .. }
+                    | Message::NoteOn { note, velocity: 0 },
+                ) if note < 128 => {
                     let count = &mut counts[note as usize];
                     if *count == 0 {
                         continue;

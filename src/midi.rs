@@ -107,7 +107,9 @@ pub enum MemberEvent {
 impl MemberEvent {
     pub fn from_midi(message: Message) -> Option<Self> {
         Some(match message {
-            Message::NoteOn { note, velocity: 0 } | Message::NoteOff(note) => Self::NoteOff(note),
+            Message::NoteOn { note, velocity: 0 }
+            | Message::NoteOff(note)
+            | Message::Midi1NoteOff { note, .. } => Self::NoteOff(note),
             Message::NoteOn { note, velocity } => Self::NoteOn { note, velocity },
             Message::PitchBend(value) => Self::Bend(value),
             Message::ControlChange { number: 74, value } => Self::Timbre(value),
@@ -132,6 +134,10 @@ pub enum Message {
         velocity: u8,
     },
     NoteOff(u8),
+    Midi1NoteOff {
+        note: u8,
+        velocity: u8,
+    },
     Midi2NoteOff {
         note: u8,
         velocity: u16,
@@ -279,7 +285,9 @@ impl PolySynth {
             Message::NoteOff(note) => self.note_off(note),
             Message::Midi2NoteOn { note, velocity } => self.note_on_16(note, velocity),
             // Release timing is defined by the patch rather than release velocity.
-            Message::Midi2NoteOff { note, .. } => self.note_off(note),
+            Message::Midi1NoteOff { note, .. } | Message::Midi2NoteOff { note, .. } => {
+                self.note_off(note)
+            }
             Message::ProgramChange(_) | Message::Midi2ProgramChange { .. } => {}
             Message::ControlChange {
                 number: number @ (6 | 98..=101),

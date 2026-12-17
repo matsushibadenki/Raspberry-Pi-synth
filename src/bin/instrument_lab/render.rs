@@ -29,16 +29,45 @@ struct Event {
 #[derive(Clone, Copy, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 enum Performance {
-    NoteOn { note: u8, velocity: u8 },
-    NoteOff { note: u8 },
-    Cc { number: u8, value: u8 },
-    PitchBend { value: i16 },
-    PolyPressure { note: u8, value: u8 },
-    Midi2NoteOn { note: u8, velocity: u16 },
-    Midi2NoteOff { note: u8, velocity: u16 },
-    Midi2Cc { number: u8, value: u32 },
-    Midi2PitchBend { value: u32 },
-    Midi2PolyPressure { note: u8, value: u32 },
+    NoteOn {
+        note: u8,
+        velocity: u8,
+    },
+    NoteOff {
+        note: u8,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        velocity: Option<u8>,
+    },
+    Cc {
+        number: u8,
+        value: u8,
+    },
+    PitchBend {
+        value: i16,
+    },
+    PolyPressure {
+        note: u8,
+        value: u8,
+    },
+    Midi2NoteOn {
+        note: u8,
+        velocity: u16,
+    },
+    Midi2NoteOff {
+        note: u8,
+        velocity: u16,
+    },
+    Midi2Cc {
+        number: u8,
+        value: u32,
+    },
+    Midi2PitchBend {
+        value: u32,
+    },
+    Midi2PolyPressure {
+        note: u8,
+        value: u32,
+    },
 }
 
 impl Performance {
@@ -47,7 +76,14 @@ impl Performance {
             Self::NoteOn { note, velocity } if note < 128 && velocity < 128 => {
                 Message::NoteOn { note, velocity }
             }
-            Self::NoteOff { note } if note < 128 => Message::NoteOff(note),
+            Self::NoteOff {
+                note,
+                velocity: None,
+            } if note < 128 => Message::NoteOff(note),
+            Self::NoteOff {
+                note,
+                velocity: Some(velocity),
+            } if note < 128 && velocity < 128 => Message::Midi1NoteOff { note, velocity },
             Self::Cc { number, value } if number < 128 && value < 128 => {
                 Message::ControlChange { number, value }
             }
@@ -132,6 +168,9 @@ pub(super) fn write(case: &Case, destination: &Path) -> Result<PathBuf> {
     if !matches!(
         kind,
         InstrumentKind::Piano
+            | InstrumentKind::PianoCfx
+            | InstrumentKind::PianoD274
+            | InstrumentKind::PianoD282
             | InstrumentKind::Strings
             | InstrumentKind::SoloString(_)
             | InstrumentKind::Wind(_)

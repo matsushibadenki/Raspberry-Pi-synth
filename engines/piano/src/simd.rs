@@ -45,6 +45,14 @@ mod imp {
         f32x4_neg(a)
     }
     #[inline(always)]
+    pub fn max(a: Raw, b: Raw) -> Raw {
+        f32x4_max(a, b)
+    }
+    #[inline(always)]
+    pub fn min(a: Raw, b: Raw) -> Raw {
+        f32x4_min(a, b)
+    }
+    #[inline(always)]
     pub fn lanes(v: Raw) -> [f32; 4] {
         [f32x4_extract_lane::<0>(v), f32x4_extract_lane::<1>(v), f32x4_extract_lane::<2>(v), f32x4_extract_lane::<3>(v)]
     }
@@ -102,6 +110,14 @@ mod imp {
     #[inline(always)]
     pub fn neg(a: Raw) -> Raw {
         unsafe { vnegq_f32(a) }
+    }
+    #[inline(always)]
+    pub fn max(a: Raw, b: Raw) -> Raw {
+        unsafe { vmaxq_f32(a, b) }
+    }
+    #[inline(always)]
+    pub fn min(a: Raw, b: Raw) -> Raw {
+        unsafe { vminq_f32(a, b) }
     }
     #[inline(always)]
     pub fn lanes(v: Raw) -> [f32; 4] {
@@ -164,6 +180,14 @@ mod imp {
     #[inline(always)]
     pub fn neg(a: Raw) -> Raw {
         unsafe { _mm_xor_ps(a, _mm_set1_ps(-0.0)) }
+    }
+    #[inline(always)]
+    pub fn max(a: Raw, b: Raw) -> Raw {
+        unsafe { _mm_max_ps(a, b) }
+    }
+    #[inline(always)]
+    pub fn min(a: Raw, b: Raw) -> Raw {
+        unsafe { _mm_min_ps(a, b) }
     }
     #[inline(always)]
     pub fn lanes(v: Raw) -> [f32; 4] {
@@ -232,6 +256,14 @@ mod imp {
         core::array::from_fn(|i| -a[i])
     }
     #[inline(always)]
+    pub fn max(a: Raw, b: Raw) -> Raw {
+        core::array::from_fn(|i| a[i].max(b[i]))
+    }
+    #[inline(always)]
+    pub fn min(a: Raw, b: Raw) -> Raw {
+        core::array::from_fn(|i| a[i].min(b[i]))
+    }
+    #[inline(always)]
     pub fn lanes(v: Raw) -> [f32; 4] {
         v
     }
@@ -256,6 +288,16 @@ mod imp {
 pub struct F4(imp::Raw);
 
 impl F4 {
+    #[inline(always)]
+    pub(crate) fn max(self, other: F4) -> F4 {
+        F4(imp::max(self.0, other.0))
+    }
+
+    #[inline(always)]
+    pub(crate) fn min(self, other: F4) -> F4 {
+        F4(imp::min(self.0, other.0))
+    }
+
     #[inline(always)]
     pub fn splat(x: f32) -> F4 {
         F4(imp::splat(x))

@@ -196,6 +196,11 @@ pub fn decode_routed(event: &Event<'_>) -> Option<(RouteAddress, Message)> {
                     note: note.note,
                     velocity: note.velocity,
                 }
+            } else if event.get_type() == EventType::Noteoff {
+                Message::Midi1NoteOff {
+                    note: note.note,
+                    velocity: note.velocity,
+                }
             } else {
                 Message::NoteOff(note.note)
             };

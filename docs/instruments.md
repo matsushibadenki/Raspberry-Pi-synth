@@ -39,6 +39,29 @@ Routes are prepared at startup and share decoded WAVs. Note Off, CC and pitch be
 - English　Basic and analog voices now normalize velocity once. Start with a low playback volume when first using presets created with the previous gain behavior.
 - 简体中文　基础与模拟音源现在只对力度归一化一次。首次使用旧版音色时，请先调低播放设备的音量，再按需调整。
 
+## Piano F1
+
+```sh
+target/release/synth 20:0 hw:CARD=USB,DEV=0 \
+  --live-route 0:1 piano --live-route 0:2 piano-cfx \
+  --sample-rate 384000 --pcm-format s32
+```
+
+| Instrument | Concert grand |
+| --- | --- |
+| `piano` | F1 |
+| `piano-cfx` | CFX |
+| `piano-d274` | D-274 |
+| `piano-d282` | D-282 |
+
+**日本語**　4種類は弦スケールと構造共鳴が異なります。DSPは響板・筐体・蓋からの放射も計算します。単独で使う場合は `--instrument piano-d274` のように指定します。弦と響板のバッファはルートごとに起動時に準備します。CC64で半ペダルを含むダンパーの位置、CC66で踏んだ時点に押さえている鍵のソステヌート、CC67でソフトペダルを操作します。MIDI 1.0とMIDI 2.0の打鍵・離鍵速度をハンマーと鍵盤・ダンパーの動作に反映します。DSPは出力レートで動作し、384 kHzでは収録済みの96 kHzの鍵盤別レベル校正を使います。
+
+**English**　The four models differ in string scale and structural resonance. The DSP also models radiation from the soundboard, cabinet, and lid. Use `--instrument piano-d274` to select a single instrument. Each route prepares its string and soundboard buffers at startup. CC64 controls damper position including half-pedaling, CC66 sustains keys held when the pedal goes down, and CC67 operates the soft pedal. MIDI 1.0 and 2.0 attack and release velocities drive the hammer, key, and damper models. DSP runs at the output rate. At 384 kHz it uses the supplied 96 kHz per-key level calibration.
+
+**简体中文**　四种型号采用不同的弦列设计和结构共鸣。DSP 也模拟音板、琴体和琴盖的声音辐射。使用 `--instrument piano-d274` 可选择单一音源。各路由在启动时准备琴弦和音板缓冲区。CC64 控制制音器位置并支持半踏板，CC66 保持踩下踏板时已经按住的琴键，CC67 控制弱音踏板。MIDI 1.0 和 MIDI 2.0 的击键与松键力度驱动琴槌、琴键和制音器模型。DSP 按输出采样率运行，在 384 kHz 下使用已有的 96 kHz 逐键电平校准。
+
+Source / 移植元 / 源码　`Piano/NativeEngine/F1` at `e9505f24e15c543d3fd43926aa5533ea13ecb146`. [MIT license](../engines/piano/LICENSE)
+
 ## MPE lower zone
 
 ```sh
@@ -120,7 +143,7 @@ Pi 5 で実行し、MIDI ポート名と DAC 名を環境に合わせて変更�
 | `--instrument` | 音源 | 主な演奏操作 |
 | --- | --- | --- |
 | `basic`（既定） | 既存の8音ポリフォニック音源 | 従来の CC・ピッチベンド |
-| `piano` | Piano F1 のハンマー・弦・響板・共鳴モデル | CC64 ダンパーペダル、CC67 ソフトペダル |
+| `piano`、`piano-cfx`、`piano-d274`、`piano-d282` | [Piano F1 の物理モデリング音源](#piano-f1) | CC64 ダンパー、CC66 ソステヌート、CC67 ソフトペダル、離鍵速度 |
 | `spectral` | Spectral Dynamics Synthesis の倍音拡散・側帯波合成 | CC1 動き、CC64 サステイン、CC74 明るさ、ピッチベンド |
 | `strings` | Strings の弓弦ウェーブガイド・胴鳴り・ルーム処理 | CC1 表現、CC64 サステイン、CC68 レガート、CC74 明るさ、CC80 ピチカート、CC81 スピッカート、ピッチベンド |
 | `analog` | Synth の信号経路を参考にした2基のオシレーター・非線形4段ラダー・VCA | 既存の ADSR・カットオフ・波形 CC、ピッチベンド |
@@ -138,7 +161,7 @@ Run the example on the Pi 5 with your MIDI port and DAC names. The same options 
 | `--instrument` | Engine | Performance controls |
 | --- | --- | --- |
 | `basic` (default) | Existing eight-voice synth | Existing CC and pitch bend |
-| `piano` | Piano F1 hammer, strings, soundboard, and resonance | CC64 damper, CC67 soft pedal |
+| `piano`, `piano-cfx`, `piano-d274`, `piano-d282` | [Piano F1 physical modeling](#piano-f1) | CC64 damper, CC66 sostenuto, CC67 soft pedal, release velocity |
 | `spectral` | Spectral Dynamics Synthesis partial diffusion and sidebands | CC1 motion, CC64 sustain, CC74 brightness, pitch bend |
 | `strings` | Strings bowed waveguide, body, and room | CC1 expression, CC64 sustain, CC68 legato, CC74 brightness, CC80 pizzicato, CC81 spiccato, pitch bend |
 | `analog` | Synth-inspired dual oscillators, nonlinear four-pole ladder, and VCA | Existing ADSR, cutoff, and waveform CC, plus pitch bend |
@@ -156,7 +179,7 @@ The engines use the 44.1–384 kHz ALSA path. Listening comparisons and Pi 5 mea
 | `--instrument` | 音源 | 演奏控制 |
 | --- | --- | --- |
 | `basic`（默认） | 原有八复音合成器 | 原有 CC 和弯音 |
-| `piano` | Piano F1 琴槌、琴弦、音板和共鸣模型 | CC64 制音踏板、CC67 弱音踏板 |
+| `piano`、`piano-cfx`、`piano-d274`、`piano-d282` | [Piano F1 物理建模音源](#piano-f1) | CC64 制音踏板、CC66 持音踏板、CC67 弱音踏板、松键力度 |
 | `spectral` | Spectral Dynamics Synthesis 的分音扩散和边带合成 | CC1 频谱运动、CC64 延音、CC74 亮度、弯音 |
 | `strings` | Strings 的弓弦波导、琴体共鸣和房间效果 | CC1 表情、CC64 延音、CC68 连奏、CC74 亮度、CC80 拨弦、CC81 跳弓、弯音 |
 | `analog` | 参考 Synth 的双振荡器、非线性四极梯形滤波器和 VCA | 原有 ADSR、截止频率和波形 CC，以及弯音 |

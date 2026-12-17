@@ -2523,7 +2523,7 @@ fn parse_options(args: &[String], simulation: bool) -> Result<Options<'_>, Box<d
             "--instrument" if !simulation && instrument.is_none() => {
                 instrument = Some(
                     InstrumentKind::parse(args.next().ok_or(USAGE)?)
-                        .ok_or("unknown instrument; use basic, piano, spectral, strings, violin, viola, cello, double-bass, analog, flute, clarinet, oboe, bassoon, trumpet, horn, trombone, tuba, timpani, snare-drum, bass-drum, xylophone, glockenspiel, cymbal or sampler")?,
+                        .ok_or("unknown instrument; use basic, piano, piano-cfx, piano-d274, piano-d282, spectral, strings, violin, viola, cello, double-bass, analog, flute, clarinet, oboe, bassoon, trumpet, horn, trombone, tuba, timpani, snare-drum, bass-drum, xylophone, glockenspiel, cymbal or sampler")?,
                 );
             }
             "--panel-gpio" if !simulation && options.panel_gpio.is_none() => {
@@ -2981,6 +2981,82 @@ mod tests {
         assert_eq!(options.settings.encoding, Encoding::S24);
         assert_eq!(options.settings.period_override, Some(2048));
         assert!(parse_options(&["--sample-rate".into(), "384001".into()], false).is_err());
+    }
+
+    #[test]
+    fn piano_alsa_midi_renders_to_s32_pcm_at_48_and_384_khz() {
+        for rate in [48_000, 384_000] {
+            let encoding = Encoding::S32;
+            let (pcm, config) = pcm_output::open(
+                "null",
+                Settings {
+                    rate,
+                    encoding,
+                    period_override: Some(1024),
+                },
+            )
+            .unwrap();
+            assert_eq!((config.rate, config.period), (rate, 1024));
+
+            let sound = SoundOptions {
+                instrument: InstrumentKind::PianoCfx,
+                ..SoundOptions::default()
+            };
+            let route = Route::new(RouteAddress::DEFAULT, rate, Patch::default(), sound).unwrap();
+            let (mut renderer, mut sender) = Renderer::from_routes(rate, vec![route]);
+            let start = Instant::now();
+            let send_notes = |sender: &mut MidiSender, at, kind, velocity| {
+                for note in 60..68 {
+                    let event = Event::new(
+                        kind,
+                        &EvNote {
+                            channel: 0,
+                            note,
+                            velocity,
+                            off_velocity: 0,
+                            duration: 0,
+                        },
+                    );
+                    let message = midi_device::decode(&event, 0).unwrap();
+                    if kind == EventType::Noteoff {
+                        assert_eq!(message, Message::Midi1NoteOff { note, velocity });
+                    }
+                    sender.send(at, message);
+                }
+            };
+            send_notes(&mut sender, start, EventType::Noteon, 96);
+
+            let io = pcm.io_bytes();
+            let mut xruns = 0;
+            let mut mono = vec![0.0; config.period];
+            let mut scratch = vec![[0.0; 2]; config.period];
+            let mut stereo = vec![[0.0; 2]; config.period];
+            let mut bytes = vec![0; config.period * encoding.frame_bytes()];
+            for block in 0..16 {
+                let at = start
+                    + Duration::from_nanos(
+                        (block * config.period as u64 * 1_000_000_000).div_ceil(u64::from(rate)),
+                    );
+                if block == 8 {
+                    send_notes(&mut sender, at, EventType::Noteoff, 37);
+                }
+                let control = Event::new(
+                    EventType::Controller,
+                    &alsa::seq::EvCtrl {
+                        channel: 0,
+                        param: 64,
+                        value: (block as i32 * 17) % 128,
+                    },
+                );
+                sender.send(at, midi_device::decode(&control, 0).unwrap());
+                renderer.render_stereo(at, &mut mono, &mut scratch, &mut stereo);
+                assert!(stereo.iter().flatten().all(|sample| sample.is_finite()));
+                encoding.stereo_frames_f64(&stereo, &mut bytes);
+                assert!(bytes.iter().any(|&byte| byte != 0));
+                write_block(&pcm, &io, &bytes, encoding, &mut xruns).unwrap();
+            }
+            assert_eq!(xruns, 0);
+        }
     }
 
     #[test]

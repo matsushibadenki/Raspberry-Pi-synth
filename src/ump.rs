@@ -111,7 +111,10 @@ fn decode_midi1(status: u8, first: u8, second: u8) -> Option<Message> {
         return None;
     }
     match status {
-        0x8 => Some(Message::NoteOff(first)),
+        0x8 => Some(Message::Midi1NoteOff {
+            note: first,
+            velocity: second,
+        }),
         0x9 if second == 0 => Some(Message::NoteOff(first)),
         0x9 => Some(Message::NoteOn {
             note: first,

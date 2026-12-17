@@ -1,21 +1,18 @@
 //! Per-key loudness levelling: a lookup table in front of the engine.
 //!
-//! The physical model is left as it is; this table only rescales the hammer
-//! velocity that a key press asks for, so that every key is heard as loud as
-//! the bass register (median of C2..C3, whose entries are kept as they were
-//! judged) played with the same force.
-//! `data/leveling.bin` is produced by
-//! `src/bin/gen_leveling.rs`, which measures each key's loudness (ISO 226
-//! equal-loudness contours, see `loudness.rs`) and solves for the scale.
-//! The table must be regenerated whenever the model changes.
+//! The upstream table scales hammer velocity against a bass reference.
+//! The acoustic scale has its own calibration relative to the neighbouring
+//! notes. Rebuild it with the offline example in `examples/regulate.rs`.
 
-use crate::design::{MIDI_LO, NKEYS};
+use crate::design::{hammer_velocity, Unison, MIDI_LO, NKEYS};
 
-static TABLE: &[u8] = include_bytes!("../data/leveling.bin");
+static REFERENCE: &[u8] = include_bytes!("../data/leveling.bin");
+static ACOUSTIC: &[u8] = include_bytes!("../data/acoustic_leveling.bin");
 
 pub struct Leveling {
-    /// Key velocities (0..1) at which the table was measured.
+    /// Key velocities, or log nominal hammer speeds for the acoustic scale.
     levels: Vec<f64>,
+    acoustic: bool,
     /// scale[key][level]: hammer velocity multiplier.
     scale: Vec<f64>,
 }
@@ -23,10 +20,19 @@ pub struct Leveling {
 impl Leveling {
     /// Load the table measured at the sample rate closest to `fs`.
     pub fn new(fs: f64) -> Leveling {
-        let u = |i: usize| u32::from_le_bytes([TABLE[4 * i], TABLE[4 * i + 1], TABLE[4 * i + 2], TABLE[4 * i + 3]]) as usize;
-        let f = |i: usize| f32::from_le_bytes([TABLE[4 * i], TABLE[4 * i + 1], TABLE[4 * i + 2], TABLE[4 * i + 3]]) as f64;
+        Self::for_unison(fs, Unison::Reference)
+    }
+
+    pub(crate) fn for_unison(fs: f64, unison: Unison) -> Self {
+        let table = match unison {
+            Unison::Reference => REFERENCE,
+            Unison::Acoustic => ACOUSTIC,
+        };
+        let bytes = |i: usize| table[4 * i..4 * i + 4].try_into().unwrap();
+        let u = |i| u32::from_le_bytes(bytes(i)) as usize;
+        let f = |i| f32::from_le_bytes(bytes(i)) as f64;
         let (n_rates, n_levels) = (u(0), u(1));
-        let levels: Vec<f64> = (0..n_levels).map(|j| f(2 + j)).collect();
+        let mut levels: Vec<f64> = (0..n_levels).map(|j| f(2 + j)).collect();
         let block = 1 + NKEYS * n_levels;
         let base = 2 + n_levels;
         let mut best: Option<usize> = None;
@@ -40,17 +46,26 @@ impl Leveling {
             Some(r) => (0..NKEYS * n_levels).map(|i| f(base + r * block + 1 + i)).collect(),
             None => vec![1.0; NKEYS * n_levels],
         };
-        Leveling { levels, scale }
+        let acoustic = matches!(unison, Unison::Acoustic);
+        if acoustic {
+            // Interpolate log scale against log nominal speed. Their sum
+            // is the log impact speed, so ordered knots stay ordered even
+            // through steep changes of compensation in the highest octave.
+            for value in &mut levels {
+                *value = hammer_velocity(*value).ln();
+            }
+        }
+        Leveling { levels, scale, acoustic }
     }
 
-    /// The table's entry for `midi` at its `j`-th key velocity (for
-    /// `gen_leveling`, which writes kept entries back unchanged).
+    /// The table's entry for `midi` at its `j`-th key velocity.
     pub fn entry(&self, midi: usize, j: usize) -> f64 {
         self.scale[(midi - MIDI_LO) * self.levels.len() + j]
     }
 
     /// Hammer velocity multiplier for `midi` struck with key velocity `vel` (0..1).
     pub fn scale(&self, midi: usize, vel: f64) -> f64 {
+        let vel = if self.acoustic { hammer_velocity(vel).ln() } else { vel };
         let n = self.levels.len();
         if n == 0 || !(MIDI_LO..MIDI_LO + NKEYS).contains(&midi) {
             return 1.0;
@@ -67,5 +82,27 @@ impl Leveling {
             }
         }
         row[n - 1]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn increasing_touch_always_increases_acoustic_hammer_speed() {
+        for fs in [44_100.0, 48_000.0, 88_200.0, 96_000.0] {
+            let table = Leveling::for_unison(fs, Unison::Acoustic);
+            for note in MIDI_LO..MIDI_LO + NKEYS {
+                let mut last = 0.0;
+                for step in 0..=1024 {
+                    let touch = step as f64 / 1024.0;
+                    let speed = hammer_velocity(touch) * table.scale(note, touch);
+                    assert!(speed > last && speed < crate::engine::MAX_HAMMER_V,
+                        "note {note} at {fs} Hz, touch {touch}: {last} -> {speed}");
+                    last = speed;
+                }
+            }
+        }
     }
 }
